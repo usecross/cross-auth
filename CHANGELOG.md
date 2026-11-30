@@ -1,6 +1,15 @@
 CHANGELOG
 =========
 
+0.63.2 - 2026-11-30
+-------------------
+
+Apple sign-in no longer answers a server error when the id_token has invalid
+claims, such as an unknown `real_user_status`. The callback now answers the
+`invalid_token` OAuth error, like other malformed provider responses.
+
+This release was contributed by [@patrick91](https://github.com/patrick91) in [#137](https://github.com/usecross/cross-auth/pull/137)
+
 0.63.1 - 2026-11-30
 -------------------
 
