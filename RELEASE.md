@@ -2,6 +2,6 @@
 release type: patch
 ---
 
-Apple's `real_user_status` now rejects a string that is not one of
-`unsupported`, `unknown` or `likely_real`, with a validation error, the same as
-an unknown integer. Before, any string passed through unchecked.
+Apple sign-in no longer answers a server error when the id_token has invalid
+claims, such as an unknown `real_user_status`. The callback now answers the
+`invalid_token` OAuth error, like other malformed provider responses.

@@ -6,7 +6,7 @@ from typing import Annotated, Any, Literal
 import httpx
 import jwt
 from cross_web import HTTPRequest
-from pydantic import BaseModel, BeforeValidator, EmailStr
+from pydantic import BaseModel, BeforeValidator, EmailStr, ValidationError
 
 from .oauth import (
     DEFAULT_TOKEN_EXCHANGE_TIMEOUT,
@@ -204,7 +204,15 @@ class AppleProvider(OIDCProvider):
         Email is always present in the id_token (when email scope is requested).
         The user's name is only available via the `extra` dict on first authorization.
         """
-        id_token_payload = AppleIdTokenPayload.model_validate(claims)
+        try:
+            id_token_payload = AppleIdTokenPayload.model_validate(claims)
+        except ValidationError as e:
+            # The callback answers OAuth errors; a ValidationError would escape
+            # as a server error.
+            raise OAuth2Exception(
+                error="invalid_token",
+                error_description="Apple id_token has invalid claims",
+            ) from e
 
         info: UserInfo = {
             "id": id_token_payload.sub,

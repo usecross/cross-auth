@@ -571,3 +571,20 @@ def test_payload_accepts_known_real_user_status_strings(status: str):
         }
     )
     assert payload.real_user_status == status
+
+
+def test_extract_user_info_rejects_invalid_claims_as_oauth_error(
+    apple_provider: AppleProvider,
+):
+    """A malformed id_token claim is an OAuth error the callback can answer."""
+    claims = {
+        "iss": "https://appleid.apple.com",
+        "sub": "user123",
+        "aud": "com.example.app",
+        "iat": 1234567890,
+        "exp": 1234571490,
+        "real_user_status": 5,
+    }
+    with pytest.raises(OAuth2Exception) as exc_info:
+        apple_provider.extract_user_info_from_claims(claims)
+    assert exc_info.value.error == "invalid_token"
