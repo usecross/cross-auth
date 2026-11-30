@@ -521,6 +521,16 @@ def _user_owns_email(context: Context, user: User, email: str) -> bool:
     return False
 
 
+def _social_account_user(context: Context, social_account: SocialAccount) -> User:
+    user = context.accounts_storage.find_user_by_id(social_account.user_id)
+    if user is None:
+        raise CrossAuthException(
+            "server_error",
+            error_description="User not found for social account",
+        )
+    return user
+
+
 def resolve_or_create_user(
     *,
     provider: OAuth2Provider,
@@ -533,11 +543,20 @@ def resolve_or_create_user(
     """Find/create a user and social account after login eligibility is checked.
 
     Raises ``CrossAuthException`` for a user ``user_can_authenticate`` refuses,
-    with its own error when it returns or raises one. An existing user found
-    by email is checked before auto-linking gives them a new way to sign in,
-    and again once it has; a new user is checked once created.
+    with its own error when it returns or raises one. The user of an existing
+    identity is checked before the identity's tokens are updated, and again
+    once its update hooks have run. An existing user found by email is checked
+    before auto-linking gives them a new way to sign in, and again once it has;
+    a new user is checked once created.
     """
     if social_account:
+        # A user who may not sign in gets nothing stored for this sign-in:
+        # their identity keeps its tokens and its update hooks do not run.
+        if context.user_can_authenticate is not None:
+            context.check_user_can_authenticate(
+                _social_account_user(context, social_account)
+            )
+
         # Native verification refreshes identity without replacing web credentials.
         credentials = ProviderCredentials.of(
             token_response if token_response is not None else social_account
@@ -551,13 +570,8 @@ def resolve_or_create_user(
             provider_email_verified=validated.email_verified,
         )
 
-        user = context.accounts_storage.find_user_by_id(social_account.user_id)
-
-        if user is None:
-            raise CrossAuthException(
-                "server_error",
-                error_description="User not found for social account",
-            )
+        # Again once the update hooks have run, as one may have refused the user.
+        user = _social_account_user(context, social_account)
         context.check_user_can_authenticate(user)
 
         return (
