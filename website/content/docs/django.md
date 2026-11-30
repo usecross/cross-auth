@@ -1201,6 +1201,9 @@ The flows send them in this order:
 | Client's logout       | `before_session_revoke`, then `session_revoked` if a token was revoked                                                                                                                                                                                                             |
 | Revoke other sessions | `before_session_revoke`, then `session_revoked` if any session was signed out                                                                                                                                                                                                      |
 
+A sign-in Django's rule refuses, such as an inactive user's, stops after
+`before_callback`: it sends no account or login signals.
+
 `user_logged_in` is Django's own signal, sent by `login()`.
 
 - **Refusing.** Raise `PermissionDenied` from any `before_*` receiver. Django
@@ -1309,10 +1312,11 @@ and has to sign in and connect the provider instead.
   sessions on the next request. This is Django's own rule,
   `ModelBackend.user_can_authenticate()`, which `CrossAuthBackend` inherits: a
   user whose `is_active` is false is refused. Cross Auth checks it once the
-  Google identity is verified, before logging in, and answers
-  `403 access_denied` ("This account is inactive."); Django checks it on every
-  request in `get_user()`, so `request.user` becomes anonymous. It is the Django
-  counterpart of the FastAPI integration's
+  Google identity is verified, before it updates the user's stored Google
+  identity or logs them in, and answers `403 access_denied` ("This account is
+  inactive."); Django checks it on every request in `get_user()`, so
+  `request.user` becomes anonymous. It is the Django counterpart of the FastAPI
+  integration's
   [`user_can_authenticate`](/docs/session-authentication#refuse-suspended-or-deleted-users),
   which Django projects do not set: to refuse suspended or deleted users, make
   `is_active` false for them, with a field or a property on your user model.

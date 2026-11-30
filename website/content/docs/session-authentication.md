@@ -281,6 +281,13 @@ returns `None`, so nobody learns whether an account may sign in without its
 password. In the same way, `auth.resolve_id_token_user()` checks once the token
 is verified, and browser sign-in once the provider has confirmed the identity.
 
+For an identity the user already has, Cross-Auth checks the user before it
+updates the identity, so a user it refuses there keeps the identity's stored
+tokens, user info and email as they were, and no `social_account.update` hooks
+run. It checks again once those hooks have run, in case one of them refused the
+user; that refusal comes after the update, which stays stored. Auto-linking
+checks the same way around attaching a new identity.
+
 To tell the user why, return a `CrossAuthException` instead of `False`. A login
 raises it in place of `access_denied`, and a use of a session counts it as
 `False`:

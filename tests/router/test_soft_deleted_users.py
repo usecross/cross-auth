@@ -180,6 +180,11 @@ def _browser_sign_in(
         )
 
 
+def _stored_access_tokens(engine: Engine) -> list[str | None]:
+    with Session(engine) as db:
+        return list(db.exec(select(SocialAccount.access_token)).all())
+
+
 @respx.mock
 def test_provider_sign_in_by_identity_answers_the_rules_error(auth, engine, deleted):
     before = _counts(engine)
@@ -190,6 +195,8 @@ def test_provider_sign_in_by_identity_answers_the_rules_error(auth, engine, dele
     assert response.json() == DELETED
     assert "session_id" not in response.cookies
     assert _counts(engine) == before
+    # The refused sign-in stores nothing, not even the provider's new tokens.
+    assert _stored_access_tokens(engine) == ["stored-access", "stored-access"]
 
 
 @respx.mock

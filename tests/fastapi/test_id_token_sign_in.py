@@ -20,8 +20,10 @@ from cross_auth.fastapi import CrossAuth
 from cross_auth._session import get_session
 from cross_auth.hooks import (
     AfterOAuthIdTokenEvent,
+    AfterSocialAccountUpdateEvent,
     BeforeLoginEvent,
     BeforeOAuthIdTokenEvent,
+    BeforeSocialAccountUpdateEvent,
 )
 from cross_auth.social_providers.github import GitHubProvider
 from cross_auth.social_providers.oauth import OAuth2Exception
@@ -682,6 +684,9 @@ def test_sign_in_refuses_a_user_user_can_authenticate_refuses(
     )
     logins: list[BeforeLoginEvent] = []
     auth.before("login")(logins.append)
+    updates: list[BeforeSocialAccountUpdateEvent | AfterSocialAccountUpdateEvent] = []
+    auth.before("social_account.update")(updates.append)
+    auth.after("social_account.update")(updates.append)
 
     with pytest.raises(CrossAuthException, match="^access_denied$"):
         auth.resolve_id_token_user("stub", VALID_TOKEN)
@@ -691,6 +696,8 @@ def test_sign_in_refuses_a_user_user_can_authenticate_refuses(
     # Each call checks once, after the token is verified.
     assert provider.validated_tokens == [VALID_TOKEN, VALID_TOKEN]
     assert checked == ["test", "test"]
+    # The identity is not updated for a refused user.
+    assert updates == []
     assert logins == []
     assert session_storage.records == {}
 
