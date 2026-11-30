@@ -211,13 +211,17 @@ class TestSignIn:
         self, client: Client, google: FakeGoogle
     ) -> None:
         user = make_user("person@example.com", is_active=False)
-        connect(user)
+        account = connect(user)
 
         response = sign_in(client, google)
 
         assert response.status_code == 403
         assert error_of(response) == "access_denied"
         assert whoami(client)["authenticated"] is False
+        # The identity is not updated for a refused user.
+        assert sent() == [*LOGIN_START, "before_callback"]
+        account.refresh_from_db()
+        assert account.provider_email == "person@example.com"
 
     def test_inactive_user_is_refused_by_a_returned_error(self) -> None:
         # Core raises it at sign-in, as above; a session use through the

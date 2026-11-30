@@ -2,6 +2,8 @@
 
 The browser callback checks the user it resolved before it issues a session
 or an authorization code, so the refusal comes back on the flow's error path.
+The user of an existing identity is checked before the identity's tokens are
+updated, and again once its update hooks have run.
 Linking that makes a provider identity a way to sign in checks the user too,
 and so does auto-linking, before it attaches the identity and again once the
 identity's after hooks have run. Every check runs
@@ -22,7 +24,12 @@ from cross_auth import User
 from cross_auth._session import create_session
 from cross_auth.exceptions import CrossAuthException
 from cross_auth.fastapi import CrossAuth
-from cross_auth.hooks import AfterOAuthCallbackEvent, AfterSocialAccountCreateEvent
+from cross_auth.hooks import (
+    AfterOAuthCallbackEvent,
+    AfterSocialAccountCreateEvent,
+    AfterSocialAccountUpdateEvent,
+    BeforeSocialAccountUpdateEvent,
+)
 from tests.conftest import SocialAccount
 
 from .conftest import (
@@ -89,6 +96,7 @@ def linked(accounts_storage) -> SocialAccount:
         provider_user_id="fake-user-1",
         provider_email="test@example.com",
         provider_email_verified=True,
+        access_token="stored-access-token",
     )
     accounts_storage.data["test"].social_accounts.append(account)
     return account
@@ -162,11 +170,81 @@ def test_session_callback_checks_the_user_once(
     assert response.status_code == 302
     created = accounts_storage.find_user_by_email("new@example.com")
     assert created is not None
-    # New users are checked like existing ones, once per sign-in.
+    # A new user is checked once, when created.
     assert rule.checked == [str(created.id)]
     assert [record.user_id for record in session_storage.records.values()] == [
         str(created.id)
     ]
+
+
+@pytest.mark.parametrize("refusal", ["false", "raised", "returned"])
+@respx.mock
+def test_a_refused_users_identity_keeps_its_tokens(
+    build_auth, session_storage, accounts_storage, linked, rule, refusal
+):
+    auth = build_auth(user_can_authenticate=rule)
+    updates: list[BeforeSocialAccountUpdateEvent | AfterSocialAccountUpdateEvent] = []
+    auth.before("social_account.update")(updates.append)
+    auth.after("social_account.update")(updates.append)
+    rule.refused.add("test")
+    if refusal != "false":
+        rule.error = SUSPENDED
+        rule.returns = refusal == "returned"
+    mock_token_and_userinfo(email="test@example.com")
+
+    with _client(auth) as client:
+        _, state = start_provider_auth(client, "/fake/login")
+        response = _callback(client, state)
+
+    assert response.status_code == (403 if refusal == "false" else 423)
+    assert rule.checked == ["test"]
+    assert updates == []
+    [account] = accounts_storage.data["test"].social_accounts
+    assert account.access_token == "stored-access-token"
+    assert account.scope is None
+    assert session_storage.records == {}
+
+
+@respx.mock
+def test_an_allowed_users_identity_gets_the_new_tokens(
+    build_auth, session_storage, accounts_storage, linked, rule
+):
+    auth = build_auth(user_can_authenticate=rule)
+    mock_token_and_userinfo(email="test@example.com")
+
+    with _client(auth) as client:
+        _, state = start_provider_auth(client, "/fake/login")
+        response = _callback(client, state)
+
+    assert response.status_code == 302
+    [account] = accounts_storage.data["test"].social_accounts
+    assert account.access_token == "provider-access-token"
+    # Before the identity is updated, and again once its hooks have run.
+    assert rule.checked == ["test", "test"]
+
+
+@respx.mock
+def test_sign_in_checks_again_once_the_identity_is_updated(
+    build_auth, session_storage, linked, rule
+):
+    # An after hook of the update refuses the user, so the sign-in stops there,
+    # as it does when an auto-linked identity's hooks refuse them.
+    auth = build_auth(user_can_authenticate=rule)
+
+    @auth.after("social_account.update")
+    def refuse_the_user(event: AfterSocialAccountUpdateEvent) -> None:
+        rule.refused.add("test")
+
+    mock_token_and_userinfo(email="test@example.com")
+
+    with _client(auth) as client:
+        _, state = start_provider_auth(client, "/fake/login")
+        response = _callback(client, state)
+
+    assert response.status_code == 403
+    assert response.json()["error"] == "access_denied"
+    assert rule.checked == ["test", "test"]
+    assert session_storage.records == {}
 
 
 @respx.mock
