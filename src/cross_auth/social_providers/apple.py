@@ -6,7 +6,7 @@ from typing import Annotated, Any, Literal
 import httpx
 import jwt
 from cross_web import HTTPRequest
-from pydantic import BaseModel, BeforeValidator, EmailStr
+from pydantic import BaseModel, BeforeValidator, EmailStr, ValidationError
 
 from .oauth import (
     DEFAULT_TOKEN_EXCHANGE_TIMEOUT,
@@ -23,6 +23,11 @@ _REAL_USER_STATUS_MAP: dict[int, Literal["unsupported", "unknown", "likely_real"
     0: "unsupported",
     1: "unknown",
     2: "likely_real",
+}
+_REAL_USER_STATUS_NAMES: dict[str, Literal["unsupported", "unknown", "likely_real"]] = {
+    "unsupported": "unsupported",
+    "unknown": "unknown",
+    "likely_real": "likely_real",
 }
 
 
@@ -57,7 +62,9 @@ def _parse_real_user_status(
         return None
 
     if isinstance(v, str):
-        return v  # type: ignore  # Already a string, assume valid
+        if (name_result := _REAL_USER_STATUS_NAMES.get(v)) is None:
+            raise ValueError(f"Invalid real_user_status value: {v}")
+        return name_result
 
     if (result := _REAL_USER_STATUS_MAP.get(v)) is None:
         raise ValueError(f"Invalid real_user_status value: {v}")
@@ -197,7 +204,15 @@ class AppleProvider(OIDCProvider):
         Email is always present in the id_token (when email scope is requested).
         The user's name is only available via the `extra` dict on first authorization.
         """
-        id_token_payload = AppleIdTokenPayload.model_validate(claims)
+        try:
+            id_token_payload = AppleIdTokenPayload.model_validate(claims)
+        except ValidationError as e:
+            # The callback answers OAuth errors; a ValidationError would escape
+            # as a server error.
+            raise OAuth2Exception(
+                error="invalid_token",
+                error_description="Apple id_token has invalid claims",
+            ) from e
 
         info: UserInfo = {
             "id": id_token_payload.sub,

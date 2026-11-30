@@ -39,6 +39,12 @@ repos:
 
   - repo: local
     hooks:
+      - id: ty-ignore-names-rule
+        name: ty ignores must name a rule
+        entry: '# ty: ignore(?!\[)'
+        language: pygrep
+        types: [python]
+
       - id: ty
         name: ty check
         entry: uv run --with ty ty check . --exclude website

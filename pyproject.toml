@@ -97,6 +97,11 @@ exclude_also = [
     "@overload",
 ]
 
+[tool.ruff.lint]
+# Blanket ignores hide the next real error; name the rule instead. Enforced by
+# pre-commit and the Lint workflow. Use `# ty: ignore[rule]` for ty.
+extend-select = ["PGH003", "PGH004"]
+
 [tool.ty.environment]
 # The shared browser suite's Django settings extend the example's settings.
 root = ["src", ".", "examples/django"]
