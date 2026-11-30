@@ -24,6 +24,11 @@ _REAL_USER_STATUS_MAP: dict[int, Literal["unsupported", "unknown", "likely_real"
     1: "unknown",
     2: "likely_real",
 }
+_REAL_USER_STATUS_NAMES: dict[str, Literal["unsupported", "unknown", "likely_real"]] = {
+    "unsupported": "unsupported",
+    "unknown": "unknown",
+    "likely_real": "likely_real",
+}
 
 
 def _parse_apple_bool_string(v: str | bool | None) -> bool:
@@ -57,7 +62,9 @@ def _parse_real_user_status(
         return None
 
     if isinstance(v, str):
-        return v  # type: ignore  # Already a string, assume valid
+        if (name_result := _REAL_USER_STATUS_NAMES.get(v)) is None:
+            raise ValueError(f"Invalid real_user_status value: {v}")
+        return name_result
 
     if (result := _REAL_USER_STATUS_MAP.get(v)) is None:
         raise ValueError(f"Invalid real_user_status value: {v}")
