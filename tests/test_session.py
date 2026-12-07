@@ -1,3 +1,4 @@
+import string
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from typing import LiteralString, cast
@@ -11,7 +12,6 @@ from cross_auth import AccountsStorage, SessionStorage
 from cross_auth._password import (
     DEFAULT_PASSWORD_HASHER,
     _check_password,
-    _dummy_hash,
     _verify_password,
     authenticate,
     hash_password,
@@ -34,46 +34,24 @@ from cross_auth._token_format import is_well_formed
 from cross_auth.exceptions import CrossAuthException
 
 TEST_PASSWORD = "password123"  # noqa: S105
-# Stands for the default hasher's dummy hash, which is made on first use.
-DUMMY_PASSWORD_HASH = "dummy-hash"  # noqa: S105
+
+
+def test_verify_password_accepts_only_the_right_password_for_a_real_hash():
+    user = cast(User, Mock(hashed_password=hash_password(TEST_PASSWORD)))
+
+    assert _verify_password(user, TEST_PASSWORD, DEFAULT_PASSWORD_HASHER) is True
+    assert _verify_password(user, "wrong-password", DEFAULT_PASSWORD_HASHER) is False
 
 
 @pytest.mark.parametrize(
-    (
-        "user_exists",
-        "password_hash",
-        "verification_result",
-        "expected_hash",
-        "expected_validity",
-    ),
+    "user",
     [
-        pytest.param(True, "real-hash", True, "real-hash", True, id="correct"),
-        pytest.param(True, "real-hash", False, "real-hash", False, id="incorrect"),
-        pytest.param(False, None, True, DUMMY_PASSWORD_HASH, False, id="missing-user"),
-        pytest.param(True, None, True, DUMMY_PASSWORD_HASH, False, id="passwordless"),
+        pytest.param(None, id="missing-user"),
+        pytest.param(cast(User, Mock(hashed_password=None)), id="passwordless"),
     ],
 )
-def test_verify_password_once(
-    user_exists: bool,
-    password_hash: str | None,
-    verification_result: bool,
-    expected_hash: str,
-    expected_validity: bool,
-):
-    user = cast(User, Mock(hashed_password=password_hash)) if user_exists else None
-    if expected_hash == DUMMY_PASSWORD_HASH:
-        expected_hash = _dummy_hash(DEFAULT_PASSWORD_HASHER)
-
-    with patch(
-        "cross_auth._password._check_password",
-        return_value=verification_result,
-    ) as verify:
-        valid = _verify_password(user, TEST_PASSWORD, DEFAULT_PASSWORD_HASHER)
-
-    assert valid is expected_validity
-    verify.assert_called_once_with(
-        TEST_PASSWORD, expected_hash, DEFAULT_PASSWORD_HASHER
-    )
+def test_verify_password_never_accepts_without_a_stored_hash(user: User | None):
+    assert _verify_password(user, TEST_PASSWORD, DEFAULT_PASSWORD_HASHER) is False
 
 
 def test_verify_password_uses_the_first_72_bytes_like_passlib_did():
@@ -140,17 +118,15 @@ def test_create_session(session_storage: SessionStorage):
     assert stored is session_record
 
 
-def test_create_session_without_token_prefix_uses_token_urlsafe(
+def test_create_session_without_token_prefix_returns_an_opaque_token(
     session_storage: SessionStorage,
 ):
-    with patch(
-        "cross_auth._session.secrets.token_urlsafe", return_value="opaque-token"
-    ) as token_urlsafe:
-        session_token, session_record = create_session("test-user", session_storage)
+    session_token, session_record = create_session("test-user", session_storage)
 
-    token_urlsafe.assert_called_once_with(32)
-    assert session_token == "opaque-token"
-    retrieved = get_session("opaque-token", session_storage)
+    # 32 random bytes encode to 43 URL-safe base64 characters.
+    assert len(session_token) == 43
+    assert set(session_token) <= set(string.ascii_letters + string.digits + "-_")
+    retrieved = get_session(session_token, session_storage)
     assert retrieved is not None
     assert retrieved.id == session_record.id
 

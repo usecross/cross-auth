@@ -45,7 +45,7 @@ def test_app(
 
         return openapi_schema
 
-    app.openapi = custom_openapi  # type: ignore
+    app.openapi = custom_openapi  # ty: ignore[invalid-assignment]  # FastAPI types openapi as a method; the test swaps in a schema builder
 
     return app
 

@@ -1,6 +1,6 @@
 [project]
 name = "cross-auth"
-version = "0.63.1"
+version = "0.63.2"
 description = "A modern Authentication Framework for Python"
 readme = "README.md"
 authors = [{ name = "Patrick Arminio", email = "patrick.arminio@gmail.com" }]
@@ -97,6 +97,11 @@ exclude_also = [
     "if TYPE_CHECKING:",
     "@overload",
 ]
+
+[tool.ruff.lint]
+# Blanket ignores hide the next real error; name the rule instead. Enforced by
+# pre-commit and the Lint workflow. Use `# ty: ignore[rule]` for ty.
+extend-select = ["PGH003", "PGH004"]
 
 [tool.ty.environment]
 # The shared browser suite's Django settings extend the example's settings.

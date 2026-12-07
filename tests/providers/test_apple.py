@@ -4,6 +4,7 @@ from typing import cast
 
 import jwt
 import pytest
+from pydantic import ValidationError as PydanticValidationError
 from cross_web import HTTPRequest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
@@ -539,3 +540,51 @@ def test_validate_user_info_missing_id(apple_provider: AppleProvider):
         apple_provider.validate_user_info(user_info)
 
     assert exc_info.value.error == "server_error"
+
+
+@pytest.mark.parametrize("status", ["bogus", "LIKELY_REAL", "2"])
+def test_payload_rejects_unknown_real_user_status_strings(status: str):
+    """A string status is checked against the known names, like an integer."""
+    with pytest.raises(PydanticValidationError):
+        AppleIdTokenPayload.model_validate(
+            {
+                "iss": "https://appleid.apple.com",
+                "sub": "user123",
+                "aud": "com.example.app",
+                "iat": 1234567890,
+                "exp": 1234571490,
+                "real_user_status": status,
+            }
+        )
+
+
+@pytest.mark.parametrize("status", ["unsupported", "unknown", "likely_real"])
+def test_payload_accepts_known_real_user_status_strings(status: str):
+    payload = AppleIdTokenPayload.model_validate(
+        {
+            "iss": "https://appleid.apple.com",
+            "sub": "user123",
+            "aud": "com.example.app",
+            "iat": 1234567890,
+            "exp": 1234571490,
+            "real_user_status": status,
+        }
+    )
+    assert payload.real_user_status == status
+
+
+def test_extract_user_info_rejects_invalid_claims_as_oauth_error(
+    apple_provider: AppleProvider,
+):
+    """A malformed id_token claim is an OAuth error the callback can answer."""
+    claims = {
+        "iss": "https://appleid.apple.com",
+        "sub": "user123",
+        "aud": "com.example.app",
+        "iat": 1234567890,
+        "exp": 1234571490,
+        "real_user_status": 5,
+    }
+    with pytest.raises(OAuth2Exception) as exc_info:
+        apple_provider.extract_user_info_from_claims(claims)
+    assert exc_info.value.error == "invalid_token"
