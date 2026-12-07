@@ -13,7 +13,8 @@ enter a code: password logins, the password grant, OAuth callbacks and
 default rule does not challenge device logins (`login_method="device"`), which a
 user approves from a browser where they are already signed in. Their sessions
 never count as a recent sign-in: they must `reauthenticate` before they enroll,
-regenerate recovery codes or remove a factor.
+regenerate recovery codes or remove a factor. With 2FA on, a `login` before hook
+that renames a `"device"` login raises `ValueError`.
 
 - `CrossAuth` gains `start_totp_enrollment`, `confirm_totp_enrollment`,
   `regenerate_recovery_codes`, `remove_mfa_factor`, `reauthenticate`,

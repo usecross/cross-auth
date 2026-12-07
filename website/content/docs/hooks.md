@@ -192,11 +192,13 @@ linking an account, and refreshing a sliding session are not logins either.
 return an updated event to change `login_method`, `max_age`, `metadata`, or the
 cookie login `response`. It cannot change who logs in: returning a different
 `user_id` (or `credential`, or adding/removing `response`) raises `ValueError`
-and nothing is issued. When a `token_issuer` mints the credential, Cross-Auth
-creates no session: `max_age` and `metadata` are `None`, and setting either
-raises `ValueError` because Cross-Auth cannot apply them. Your issuer decides
-its token's lifetime and claims; the hooks can still deny the login before the
-issuer is called.
+and nothing is issued. So does renaming a `"device"` login when
+[two-factor authentication](/docs/two-factor#which-sign-ins-are-challenged) is
+on, which treats that label specially. When a `token_issuer` mints the
+credential, Cross-Auth creates no session: `max_age` and `metadata` are `None`,
+and setting either raises `ValueError` because Cross-Auth cannot apply them.
+Your issuer decides its token's lifetime and claims; the hooks can still deny
+the login before the issuer is called.
 
 `login_method` says how the user signed in: the provider id for a browser OAuth
 sign-in, an authorization code or `sign_in_with_id_token`, `"password"` for the

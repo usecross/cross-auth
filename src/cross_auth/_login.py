@@ -70,6 +70,8 @@ def run_login(
         mfa.check_sign_in(event.user_id, event.login_method)
     approved = hooks.run_before("login", event)
     _check_login_rewrite(event, approved)
+    if mfa is not None:
+        mfa.check_device_login_kept(event.login_method, approved.login_method)
 
     issued, session_record = issue(approved)
     if after_issue is not None:

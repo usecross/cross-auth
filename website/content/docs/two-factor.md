@@ -98,12 +98,13 @@ which never challenges a provider sign-in.
 
 Put the new key first in `secret_keys` and keep the old one after it. A secret
 the old key encrypted is encrypted again with the new one the next time its
-authenticator's code is accepted, so each user moves over as they sign in. Drop
-the old key only once they have: a secret that no key decrypts stops working.
-Its user's correct codes then answer `invalid_code` (their recovery codes still
-work), and each attempt logs a warning on the `cross_auth._mfa` logger with the
-factor's and the user's ID. Your own `encrypt` and `decrypt` rotate keys
-themselves.
+authenticator's code is accepted, so each authenticator moves over when it is
+next used; a user with two moves them one at a time. Drop the old key only once
+every process has the new key first and every authenticator has been used since:
+a secret that no key decrypts stops working. Its user's correct codes then
+answer `invalid_code` (their recovery codes still work), and each attempt logs a
+warning on the `cross_auth._mfa` logger with the factor's and the user's ID.
+Your own `encrypt` and `decrypt` rotate keys themselves.
 
 ### Which sign-ins are challenged
 

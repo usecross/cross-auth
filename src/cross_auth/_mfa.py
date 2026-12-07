@@ -518,6 +518,21 @@ class MFA:
 
     # Sign-in --------------------------------------------------------------
 
+    def check_device_login_kept(
+        self, original: str | None, approved: str | None
+    ) -> None:
+        """Refuse a ``login`` before hook that renames a device login.
+
+        ``check_sign_in`` saw it as one and may have asked for no code. Under
+        another label its session would also count as a recent sign-in, which
+        a device login's never does, and could change 2FA settings at once.
+        """
+        if original == DEVICE_LOGIN_METHOD and approved != DEVICE_LOGIN_METHOD:
+            raise ValueError(
+                'login before hooks cannot rename the "device" login method '
+                "when two-factor authentication is on"
+            )
+
     def check_sign_in(self, user_id: str, login_method: str | None) -> None:
         """Raise ``MFARequired`` (without a challenge) if this sign-in needs 2FA.
 

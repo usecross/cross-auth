@@ -917,6 +917,27 @@ def _paused(auth: CrossAuth) -> str:
     return paused.value.challenge
 
 
+def test_token_names_a_revoked_sign_in_invalid_grant(
+    auth: CrossAuth, enrolled: tuple[str, list[str]]
+) -> None:
+    """As an mfa_token that expired: OAuth's name for a grant that is gone."""
+    secret, _ = enrolled
+    with app_for(auth) as client:
+        challenge = _password_grant_challenge(auth, client)
+        auth.revoke_all_sessions(user_id="test")
+        refused = client.post(
+            "/token",
+            data={
+                "grant_type": "urn:cross-auth:grant-type:mfa",
+                "client_id": "app-client",
+                "mfa_token": challenge,
+                "otp": code_now(secret, 1),
+            },
+        )
+    assert refused.status_code == 400
+    assert refused.json()["error"] == "invalid_grant"
+
+
 def test_a_sign_in_started_after_the_revocation_finishes(
     auth: CrossAuth, enrolled: tuple[str, list[str]]
 ) -> None:
@@ -1211,6 +1232,24 @@ def test_a_device_logins_session_must_reauthenticate_before_changing_2fa(
         assert confirmed.status_code == 200, confirmed.text
         allowed = change(client)
     assert allowed.status_code == 200, allowed.text
+
+
+def test_a_login_hook_cannot_rename_a_device_login(
+    auth: CrossAuth,
+    enrolled: tuple[str, list[str]],
+    session_storage: MemorySessionStorage,
+) -> None:
+    """The rule asked it for no code, as a device login: under another label
+    its session would also count as a recent sign-in."""
+
+    @auth.before("login")
+    def rename(event: BeforeLoginEvent) -> BeforeLoginEvent:
+        return replace(event, login_method="cli")
+
+    before = len(session_storage.records)
+    with pytest.raises(ValueError, match="device"):
+        auth.issue_session_token("test", login_method="device")
+    assert len(session_storage.records) == before
 
 
 @pytest.mark.parametrize("change", CHANGES_TO_2FA)

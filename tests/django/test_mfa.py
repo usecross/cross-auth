@@ -1583,6 +1583,12 @@ def test_setting_2fa_up_ends_the_session_this_browser_still_had(
         response = sign_in(client, google, Account(email="person@example.com"))
         assert response["Location"] == "/auth/mfa/verify"
         assert whoami(client)["authenticated"] is True
+        # The session itself must end, not only this browser's cookie.
+        copied = Client()
+        copied.cookies[settings.SESSION_COOKIE_NAME] = client.cookies[
+            settings.SESSION_COOKIE_NAME
+        ].value
+        assert whoami(copied)["authenticated"] is True
 
         shown = client.get("/auth/mfa/verify").context["enrollment"]
         confirmed = csrf_post(
@@ -1593,6 +1599,7 @@ def test_setting_2fa_up_ends_the_session_this_browser_still_had(
         assert len(confirmed.context["recovery_codes"]) == 10
         # 2FA is on: no session without it is left, in this browser either.
         assert whoami(client)["authenticated"] is False
+        assert whoami(copied)["authenticated"] is False
 
         csrf_post(client, "/auth/mfa/verify")
         assert whoami(client)["user_id"] == str(user.pk)

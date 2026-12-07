@@ -1385,9 +1385,10 @@ wrong session engine (`cross_auth.E008`).
 TOTP secrets are encrypted with keys derived from `SECRET_KEY`; rotating it
 through `SECRET_KEY_FALLBACKS` keeps them readable. A secret under a fallback
 key is encrypted again with `SECRET_KEY` the next time its authenticator's code
-is accepted. Keep the old key in `SECRET_KEY_FALLBACKS` until your users have
-signed in with a code, which is longer than sessions need it: once it is
-removed, an authenticator still under it stops working (see
+is accepted. Keep the old key in `SECRET_KEY_FALLBACKS` until every process runs
+with the new `SECRET_KEY` and every authenticator has been used since, which is
+longer than sessions need it: once it is removed, an authenticator still under
+it stops working (see
 [Rotating the encryption keys](/docs/two-factor#rotating-the-encryption-keys)).
 
 `requires_mfa` receives the native user and the provider ID of a Cross Auth
