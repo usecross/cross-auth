@@ -43,6 +43,10 @@ export interface App {
   // Scans nothing: reads the key shown next to the QR code, confirms the
   // first code and returns the recovery codes shown once.
   enrollTotp(page: Page): Promise<TwoFactorEnrollment>
+  // The same on the verify step of a sign-in that must set 2FA up (the
+  // examples' REQUIRE_2FA=1), where the key is already on the page. Stops at
+  // the recovery codes, whose "I saved them" button finishes the sign-in.
+  confirmTotpAtSignIn(page: Page): Promise<TwoFactorEnrollment>
   enterSignInCode(page: Page, code: string): Promise<void>
   enterRecoveryCode(page: Page, code: string): Promise<void>
   regenerateRecoveryCodes(page: Page): Promise<string[]>

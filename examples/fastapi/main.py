@@ -89,6 +89,10 @@ SPA_CLIENT_ID = "spa-example"
 # Encrypts authenticator secrets. Set your own key outside the demo.
 MFA_SECRET_KEY = os.environ.get("EXAMPLE_MFA_KEY", "example-mfa-key-do-not-use")
 MFA_CHALLENGE_COOKIE = "mfa_challenge"
+# REQUIRE_2FA=1 requires two-factor authentication of everyone: a user without
+# an authenticator sets one up on the verify page as they sign in. Unset, only
+# users who turned it on at /settings/2fa are asked for a code.
+REQUIRE_2FA = os.environ.get("REQUIRE_2FA") == "1"
 MAX_HOOK_EVENTS = 20
 # Small page size so the demo's handful of sessions paginate visibly.
 SESSIONS_PAGE_SIZE = 5
@@ -363,6 +367,13 @@ def user_can_authenticate(user: UserProtocol) -> bool:
     return isinstance(user, User) and user.is_active
 
 
+def require_two_factor(user: UserProtocol, login_method: str | None) -> bool:
+    # The rule behind REQUIRE_2FA=1. A requires_mfa of your own decides alone,
+    # so this one asks every sign-in for a second factor. A user who has none
+    # yet is not refused: their sign-in waits while they set one up.
+    return True
+
+
 def resolve_auth_user(request: HTTPRequest) -> User | None:
     session_user = get_session_user(
         request,
@@ -469,6 +480,7 @@ auth = CrossAuth(
     get_user_from_request=resolve_auth_user,
     user_can_authenticate=user_can_authenticate,
     mfa_storage=mfa_storage,
+    requires_mfa=require_two_factor if REQUIRE_2FA else None,
     default_next_url="/profile",
     # Explicit here; needed when redirect URIs must not be derived from the
     # incoming request (e.g. behind a proxy).
@@ -692,6 +704,7 @@ MFA_ERRORS = {
     "invalid_password": "That password is not correct.",
     "email_not_verified": "Verify your email address before turning on two-factor authentication.",
     "enrollment_not_found": "That took too long. Start again.",
+    "mfa_enrollment_required": "Set up two-factor authentication to finish signing in.",
 }
 
 # The two-factor pages in ../frontend/src/pages/two-factor are shared with the
@@ -699,24 +712,127 @@ MFA_ERRORS = {
 SITE = "fastapi"
 
 
-@app.get("/login/2fa")
-def login_two_factor(request: Request, inertia: InertiaDep, error: str | None = None):
-    # Posts to the router's POST /auth/mfa/verify, which finishes the sign-in
-    # and sends wrong codes back here with ?error=.
-    expired = MFA_CHALLENGE_COOKIE not in request.cookies or error in (
-        "invalid_challenge",
-        "mfa_locked",
-    )
+def _verify_page(
+    inertia: InertiaDep,
+    *,
+    error: str | None = None,
+    methods: list[str] | None = None,
+    enrolled: bool = False,
+    status_code: int = 200,
+):
+    # Without methods the sign-in has expired, or cannot finish: the page
+    # only links back to the sign-in form.
     return inertia.render(
         "two-factor/Verify",
         {
             "site": SITE,
-            "error": MFA_ERRORS.get(error or "", error),
-            "expired": expired,
-            "methods": [] if expired else ["totp", "recovery_code"],
+            "error": error,
+            "expired": methods is None,
+            "methods": methods or [],
+            "enrolled": enrolled,
             "next": "",
             "urls": {"verify": "/auth/mfa/verify", "sign_in": "/"},
         },
+        status_code=status_code,
+    )
+
+
+@app.get("/login/2fa")
+def login_two_factor(request: Request, inertia: InertiaDep, error: str | None = None):
+    # Posts to the router's POST /auth/mfa/verify, which finishes the sign-in
+    # and sends wrong codes back here with ?error=.
+    notice = MFA_ERRORS.get(error or "", error)
+    # The sign-in in the challenge cookie, which the password form above and
+    # the provider callback set. None once it has expired.
+    pending = auth.get_pending_mfa(request)
+    if pending is None or error in ("invalid_challenge", "mfa_locked"):
+        return _verify_page(inertia, error=notice)
+    if not pending.enrollment_required:
+        # A code, a recovery code or, once the sign-in set its authenticator
+        # up below, nothing more than the post that finishes it.
+        return _verify_page(
+            inertia, error=notice, methods=pending.methods, enrolled=pending.enrolled
+        )
+
+    # The app requires 2FA (REQUIRE_2FA=1) of a user who has no authenticator.
+    # The sign-in's challenge stands in for the session that turning 2FA on
+    # otherwise needs: start the enrollment with it, and show the key.
+    try:
+        enrollment = auth.start_totp_enrollment(
+            request,
+            name="Authenticator app",
+            challenge=request.cookies[MFA_CHALLENGE_COOKIE],
+        )
+    except CrossAuthException as refused:
+        # Such as email_not_verified: nothing to set up, so no way to finish.
+        return _verify_page(
+            inertia,
+            error=MFA_ERRORS.get(refused.error, refused.error_description),
+            status_code=refused.status_code,
+        )
+    return _enroll_page(
+        inertia,
+        enrollment_id=enrollment.enrollment_id,
+        secret=enrollment.secret,
+        otpauth_uri=enrollment.otpauth_uri,
+        error=notice,
+        sign_in=True,
+        status_code=200,
+    )
+
+
+@app.get("/login/2fa/setup")
+def login_two_factor_setup_reloaded() -> RedirectResponse:
+    # Reloading a page the post below rendered may ask for it with a GET. The
+    # verify page shows the step the sign-in is at: a new key, or, once the
+    # authenticator is stored, the button that finishes it.
+    return RedirectResponse(url="/login/2fa", status_code=303)
+
+
+@app.post("/login/2fa/setup")
+def login_two_factor_setup(
+    request: Request,
+    inertia: InertiaDep,
+    enrollment_id: Annotated[str, Form()],
+    code: Annotated[str, Form()],
+    secret: Annotated[str, Form()],
+    otpauth_uri: Annotated[str, Form()],
+):
+    # The first code of the authenticator a waiting sign-in set up. It is that
+    # sign-in's second factor, so the recovery codes page finishes it with a
+    # post to /auth/mfa/verify that carries no code.
+    pending = auth.get_pending_mfa(request)
+    if pending is None:
+        return RedirectResponse(
+            url="/login/2fa?error=invalid_challenge", status_code=303
+        )
+    if pending.enrolled:
+        # Posted again, as a reload of the recovery codes page may do: the
+        # authenticator is stored, and the verify page offers the last step.
+        return RedirectResponse(url="/login/2fa", status_code=303)
+    try:
+        confirmed = auth.confirm_totp_enrollment(
+            request,
+            challenge=request.cookies[MFA_CHALLENGE_COOKIE],
+            enrollment_id=enrollment_id,
+            code=code,
+        )
+    except CrossAuthException as error:
+        if error.error != "invalid_code":
+            # Expired or refused: the verify page says which, and starts over.
+            query = urlencode({"error": error.error})
+            return RedirectResponse(url=f"/login/2fa?{query}", status_code=303)
+        # The enrollment waits ten minutes: show the same secret again.
+        return _enroll_page(
+            inertia,
+            enrollment_id=enrollment_id,
+            secret=secret,
+            otpauth_uri=otpauth_uri,
+            error=MFA_ERRORS["invalid_code"],
+            sign_in=True,
+        )
+    return _codes_page(
+        inertia, confirmed.recovery_codes or [], finish="/auth/mfa/verify"
     )
 
 
@@ -778,7 +894,17 @@ def _enroll_page(
     secret: str,
     otpauth_uri: str,
     error: str | None = None,
+    # The page is a step of signing in (see login_two_factor), not of the
+    # settings: it confirms at /login/2fa/setup, and nobody is signed in.
+    sign_in: bool = False,
+    status_code: int | None = None,
 ):
+    if sign_in:
+        urls = {"confirm": "/login/2fa/setup", "cancel": "/"}
+    else:
+        urls = {"confirm": "/settings/2fa/confirm", "cancel": "/settings/2fa"}
+    if status_code is None:
+        status_code = 400 if error else 200
     return inertia.render(
         "two-factor/Enroll",
         {
@@ -788,16 +914,19 @@ def _enroll_page(
             "otpauth_uri": otpauth_uri,
             "qr_svg": _qr_svg(otpauth_uri),
             "error": error,
-            "urls": {"confirm": "/settings/2fa/confirm", "cancel": "/settings/2fa"},
+            "sign_in": sign_in,
+            "urls": urls,
         },
-        status_code=400 if error else 200,
+        status_code=status_code,
     )
 
 
-def _codes_page(inertia: InertiaDep, codes: list[str]):
+def _codes_page(inertia: InertiaDep, codes: list[str], *, finish: str | None = None):
+    # finish: where the page posts to finish a sign-in that set 2FA up; the
+    # settings pages link back to themselves instead.
+    urls = {"finish": finish} if finish else {"done": "/settings/2fa"}
     return inertia.render(
-        "two-factor/RecoveryCodes",
-        {"site": SITE, "codes": codes, "urls": {"done": "/settings/2fa"}},
+        "two-factor/RecoveryCodes", {"site": SITE, "codes": codes, "urls": urls}
     )
 
 

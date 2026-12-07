@@ -1,6 +1,6 @@
 import { expect, type Page } from "@playwright/test"
 
-import type { App } from "./app.js"
+import type { App, TwoFactorEnrollment } from "./app.js"
 import { currentStep, totp } from "./totp.js"
 
 // Only the example apps' routes and UI labels differ. Browser actions and
@@ -98,19 +98,12 @@ export function createBrowserApp(
       await page
         .getByRole("button", { name: "Set up an authenticator app", exact: true })
         .click()
-      // The QR code is rendered by the app itself, as an inline SVG.
-      await expect(page.getByTestId("totp-qr").locator("svg")).toBeVisible()
-      const secret = (await page.getByTestId("totp-secret").textContent())?.trim()
-      if (!secret) throw new Error("The enrollment page showed no key")
-      const step = currentStep()
-      await page
-        .getByLabel("Code from your authenticator app")
-        .fill(totp(secret, step))
-      await page.getByRole("button", { name: "Turn on", exact: true }).click()
-      const recoveryCodes = await readRecoveryCodes(page)
+      const enrollment = await confirmFirstCode(page)
       await page.getByRole("link", { name: "I saved them", exact: true }).click()
-      return { secret, step, recoveryCodes }
+      return enrollment
     },
+
+    confirmTotpAtSignIn: confirmFirstCode,
 
     async enterSignInCode(page, code) {
       const field = page.getByLabel("Code from your authenticator app")
@@ -158,6 +151,22 @@ export function createBrowserApp(
     },
   }
   return app
+}
+
+// On the page that shows a new authenticator key: reads it, confirms its
+// first code and reads the recovery codes the next page shows once.
+async function confirmFirstCode(page: Page): Promise<TwoFactorEnrollment> {
+  // The QR code is rendered by the app itself, as an inline SVG.
+  await expect(page.getByTestId("totp-qr").locator("svg")).toBeVisible()
+  const secret = (await page.getByTestId("totp-secret").textContent())?.trim()
+  if (!secret) throw new Error("The enrollment page showed no key")
+  const step = currentStep()
+  await page
+    .getByLabel("Code from your authenticator app")
+    .fill(totp(secret, step))
+  await page.getByRole("button", { name: "Turn on", exact: true }).click()
+  const recoveryCodes = await readRecoveryCodes(page)
+  return { secret, step, recoveryCodes }
 }
 
 async function readRecoveryCodes(page: Page): Promise<string[]> {

@@ -55,6 +55,17 @@ sign-ins there, `core.views.two_factor_verify` reads the methods with
 2FA needs a Google account connected with the user's email address, which counts
 as a verified email.
 
+To require two-factor authentication of everyone, set `REQUIRE_2FA=1` (in
+`.env`, or before `runserver`). It sets `CROSS_AUTH["MFA"]["requires_mfa"]` to
+`core.two_factor.require_two_factor`, which returns `True` for every sign-in. A
+user without an authenticator is not refused: their sign-in waits on the verify
+page, which shows the QR code and key (`core.views.two_factor_verify`), takes
+the first code and shows the recovery codes (`core.views.two_factor_setup`), and
+then signs them in. The rule about a verified email still applies, so a user
+with only a password, such as one made with `createsuperuser`, is told to
+connect Google and cannot sign in while the variable is set. Unset, nothing
+changes: only users who turned 2FA on are asked for a code.
+
 The project uses SQLite (`db.sqlite3`, ignored by Git) and Django's development
 settings. See the guide's production checklist before deploying anything based
 on it.

@@ -118,6 +118,11 @@ LOGIN_URL = "login"
 LOGIN_REDIRECT_URL = "home"
 LOGOUT_REDIRECT_URL = "home"
 
+# REQUIRE_2FA=1 requires two-factor authentication of everyone: a user without
+# an authenticator sets one up on the verify page as they sign in. Unset, only
+# users who turned it on are asked for a code.
+REQUIRE_2FA = os.environ.get("REQUIRE_2FA") == "1"
+
 CROSS_AUTH = {
     "PROVIDERS": [
         GoogleProvider(
@@ -131,5 +136,7 @@ CROSS_AUTH = {
         "issuer": "Cross Auth Django example",
         # Sign-ins that wait for a code go to the example's own page.
         "verify_url": "two_factor_verify",
+        # None leaves the decision to Cross Auth: users with 2FA on.
+        "requires_mfa": ("core.two_factor.require_two_factor" if REQUIRE_2FA else None),
     },
 }

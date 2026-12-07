@@ -110,6 +110,9 @@ Test-only configuration stays out of the examples' defaults:
 - FastAPI: `examples/fastapi/main.py` reads `EXAMPLE_BASE_URL`,
   `EXAMPLE_DATABASE_URL` and `GOOGLE_EMULATOR_URL`. Unset, the demo is the same
   in-memory GitHub-only app as before.
+- A spec adds environment variables to its scenarios' app process with
+  `test.use({ serverEnv: { ... } })`, as the required 2FA specs do with the
+  examples' `REQUIRE_2FA=1`.
 
 Both apps subclass `GoogleProvider` only to accept the emulator's issuer (its
 own URL). The provider derives JWKS cache identity from its endpoint. Signature,
@@ -140,6 +143,12 @@ Shared, run for each framework:
   confirmed enrollment are refused, the next code works. Then a recovery code
   signs in once, regenerating replaces every old code, and removing the
   authenticator lets Google sign in alone again.
+- Required two-factor authentication (`contract/two-factor-required.spec.ts`,
+  with the examples' `REQUIRE_2FA=1`): a new Google user has no session until
+  they set up an authenticator on the verify step. A wrong first code keeps the
+  same key; the right one shows the recovery codes, and saving them finishes the
+  sign-in. The next sign-in is the ordinary code step. Reloading the recovery
+  codes page leaves the sign-in finishable.
 
 Assertions use the app's own pages and the rows in its database (`facts` returns
 the users with an email and the Google identities that belong to them or report
@@ -149,6 +158,12 @@ Framework-specific, run only for that framework:
 
 - Django (`django/csrf.spec.ts`): the provider views are POSTs behind
   `CsrfViewMiddleware`; a request without a token is refused.
+- Django (`django/two-factor-required.spec.ts`): with `REQUIRE_2FA=1`, a user
+  with only a password has no verified email, so the verify step tells them to
+  connect Google and they stay signed out.
+- FastAPI (`fastapi/two-factor-required.spec.ts`): with `REQUIRE_2FA=1`, a
+  password user, whose email is verified, sets 2FA up from the example's own
+  password form.
 - FastAPI (`fastapi/connect-integration.spec.ts`): `GET /auth/google/connect`
   adds an integration-only connection, which sign-in refuses. Django only offers
   login-enabled linking, so the shared "connect" step uses each framework's

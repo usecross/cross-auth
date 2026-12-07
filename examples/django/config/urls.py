@@ -10,6 +10,7 @@ urlpatterns = [
     path("accounts/", include("django.contrib.auth.urls")),
     path("auth/", include("cross_auth.django.urls")),
     path("accounts/2fa/", views.two_factor_verify, name="two_factor_verify"),
+    path("accounts/2fa/setup/", views.two_factor_setup, name="two_factor_setup"),
     path("profile/", views.profile, name="profile"),
     path("settings/2fa/", views.two_factor, name="two_factor"),
     path("settings/2fa/start/", views.two_factor_start, name="two_factor_start"),

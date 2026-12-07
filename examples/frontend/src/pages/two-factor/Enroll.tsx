@@ -10,6 +10,10 @@ interface Props extends TwoFactorProps {
   otpauth_uri: string
   // Rendered by the backend: the URI holds the secret, so no QR service.
   qr_svg: string
+  // The page is a step of signing in: the app requires two-factor
+  // authentication of a user who has no authenticator yet. Nobody is signed
+  // in, and urls.confirm confirms the setup for the sign-in that is waiting.
+  sign_in?: boolean
   urls: { confirm: string; cancel: string }
 }
 
@@ -18,10 +22,13 @@ export default function Enroll(props: Props) {
   return (
     <SitePage site={props.site} title="Set up an authenticator app">
       <Hero
-        eyebrow="Settings"
+        eyebrow={props.sign_in ? "Sign in" : "Settings"}
         title="Set up an authenticator app"
         notice={props.error}
-      />
+      >
+        {props.sign_in &&
+          "This account must turn on two-factor authentication to sign in."}
+      </Hero>
       <Grid single>
         <Section>
           <p>Scan this code with your authenticator app.</p>

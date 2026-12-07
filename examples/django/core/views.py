@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from functools import wraps
 from typing import Any, Concatenate, ParamSpec
+from urllib.parse import urlencode
 
 import qrcode
 import qrcode.image.svg
@@ -111,28 +112,140 @@ class LoginView(auth_views.LoginView):
         )
 
 
-def two_factor_verify(request: HttpRequest) -> HttpResponse:
-    """The code step of every sign-in (CROSS_AUTH["MFA"]["verify_url"]).
-
-    Its forms post to Cross Auth's verify view, which finishes the sign-in and
-    sends wrong codes back here with ``?error=``.
-    """
-    pending = get_pending_mfa(request)
-    error = request.GET.get("error")
+def _verify_page(
+    request: HttpRequest,
+    *,
+    error: str | None,
+    next_url: str,
+    methods: list[str] | None = None,
+    enrolled: bool = False,
+    status: int = 200,
+) -> HttpResponse:
+    # Without methods the sign-in has expired, or cannot finish: the page
+    # only links back to the login form.
     return render(
         request,
         "two-factor/Verify",
         {
             "site": SITE,
-            "error": ERRORS.get(error or "", error),
-            "expired": pending is None,
-            "methods": [] if pending is None else pending.methods,
-            "next": request.GET.get("next", ""),
+            "error": error,
+            "expired": methods is None,
+            "methods": methods or [],
+            "enrolled": enrolled,
+            "next": next_url,
             "urls": {
                 "verify": reverse("cross_auth:mfa_verify"),
                 "sign_in": reverse("login"),
             },
         },
+        status_code=status,
+    )
+
+
+def two_factor_verify(request: HttpRequest) -> HttpResponse:
+    """The code step of every sign-in (CROSS_AUTH["MFA"]["verify_url"]).
+
+    Its forms post to Cross Auth's verify view, which finishes the sign-in and
+    sends wrong codes back here with ``?error=``.
+
+    With ``REQUIRE_2FA=1`` a user who has no authenticator sets one up here
+    first: this view shows the key, ``two_factor_setup`` takes its first code
+    and shows the recovery codes, and their button finishes the sign-in.
+    """
+    pending = get_pending_mfa(request)
+    error = request.GET.get("error")
+    notice = ERRORS.get(error or "", error)
+    next_url = request.GET.get("next", "")
+    if pending is None:
+        return _verify_page(request, error=notice, next_url=next_url)
+    if not pending.enrollment_required:
+        # A code, a recovery code or, once the sign-in set its authenticator
+        # up, nothing more than the post that finishes it.
+        return _verify_page(
+            request,
+            error=notice,
+            next_url=next_url,
+            methods=pending.methods,
+            enrolled=pending.enrolled,
+        )
+
+    # Nobody is signed in: while this browser's sign-in must set 2FA up, the
+    # enrollment functions act for it, and it stands in for the session.
+    try:
+        enrollment = start_totp_enrollment(request, name="Authenticator app")
+    except CrossAuthException as refused:
+        # Such as email_not_verified: nothing to set up, so no way to finish.
+        return _verify_page(
+            request,
+            error=ERRORS.get(refused.error, refused.error_description),
+            next_url=next_url,
+            status=refused.status_code,
+        )
+    return _enroll_page(
+        request,
+        enrollment_id=enrollment.enrollment_id,
+        secret=enrollment.secret,
+        otpauth_uri=enrollment.otpauth_uri,
+        error=notice,
+        sign_in=True,
+        next_url=next_url,
+        status=200,
+    )
+
+
+def _back_to_verify(next_url: str, error: str | None = None) -> HttpResponse:
+    query = {"error": error or "", "next": next_url}
+    query = urlencode({key: value for key, value in query.items() if value})
+    url = reverse("two_factor_verify")
+    return redirect(f"{url}?{query}" if query else url)
+
+
+def two_factor_setup(request: HttpRequest) -> HttpResponse:
+    """The first code of the authenticator a waiting sign-in set up.
+
+    It is that sign-in's second factor, so the recovery codes page finishes
+    the sign-in with a post to Cross Auth's verify view that carries no code.
+    """
+    # In the URL, not the form: it survives a reload.
+    next_url = request.GET.get("next", "")
+    if request.method != "POST":
+        # Reloading a page this view rendered may ask for it with a GET. The
+        # verify page shows the step the sign-in is at: a new key, or, once
+        # the authenticator is stored, the button that finishes it.
+        return _back_to_verify(next_url)
+    pending = get_pending_mfa(request)
+    if pending is None:
+        return _back_to_verify(next_url, "invalid_challenge")
+    if not pending.enrollment_required:
+        # Nothing to set up. Posted again, as a reload of the recovery codes
+        # page may do, the authenticator is stored: the verify page offers
+        # the last step.
+        return _back_to_verify(next_url)
+    try:
+        confirmed = confirm_totp_enrollment(
+            request,
+            enrollment_id=request.POST.get("enrollment_id", ""),
+            code=request.POST.get("code", ""),
+        )
+    except CrossAuthException as error:
+        if error.error != "invalid_code":
+            # Expired or refused: the verify page says which, and starts over.
+            return _back_to_verify(next_url, error.error)
+        # Show the same secret again; the enrollment waits ten minutes.
+        return _enroll_page(
+            request,
+            enrollment_id=request.POST.get("enrollment_id", ""),
+            secret=request.POST.get("secret", ""),
+            otpauth_uri=request.POST.get("otpauth_uri", ""),
+            error=ERRORS["invalid_code"],
+            sign_in=True,
+            next_url=next_url,
+        )
+    return _codes_page(
+        request,
+        confirmed.recovery_codes or [],
+        finish=reverse("cross_auth:mfa_verify"),
+        next_url=next_url,
     )
 
 
@@ -189,7 +302,24 @@ def _enroll_page(
     secret: str,
     otpauth_uri: str,
     error: str | None = None,
+    # The page is a step of signing in (see two_factor_verify), not of the
+    # settings: it confirms at two_factor_setup, and nobody is signed in.
+    sign_in: bool = False,
+    next_url: str = "",
+    status: int | None = None,
 ) -> HttpResponse:
+    if sign_in:
+        confirm = reverse("two_factor_setup")
+        if next_url:
+            confirm += "?" + urlencode({"next": next_url})
+        urls = {"confirm": confirm, "cancel": reverse("login")}
+    else:
+        urls = {
+            "confirm": reverse("two_factor_confirm"),
+            "cancel": reverse("two_factor"),
+        }
+    if status is None:
+        status = 400 if error else 200
     return render(
         request,
         "two-factor/Enroll",
@@ -200,20 +330,27 @@ def _enroll_page(
             "otpauth_uri": otpauth_uri,
             "qr_svg": _qr_svg(otpauth_uri),
             "error": error,
-            "urls": {
-                "confirm": reverse("two_factor_confirm"),
-                "cancel": reverse("two_factor"),
-            },
+            "sign_in": sign_in,
+            "urls": urls,
         },
-        status_code=400 if error else 200,
+        status_code=status,
     )
 
 
-def _codes_page(request: HttpRequest, codes: list[str]) -> HttpResponse:
+def _codes_page(
+    request: HttpRequest,
+    codes: list[str],
+    *,
+    finish: str | None = None,
+    next_url: str = "",
+) -> HttpResponse:
+    # finish: where the page posts to finish a sign-in that set 2FA up; the
+    # settings pages link back to themselves instead.
+    urls = {"finish": finish} if finish else {"done": reverse("two_factor")}
     return render(
         request,
         "two-factor/RecoveryCodes",
-        {"site": SITE, "codes": codes, "urls": {"done": reverse("two_factor")}},
+        {"site": SITE, "codes": codes, "next": next_url, "urls": urls},
     )
 
 
