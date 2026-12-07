@@ -74,8 +74,8 @@ factors and recovery codes run one after the other. Any storage implementing the
 
 | Key                        | Default         | Meaning                                                                                                      |
 | -------------------------- | --------------- | ------------------------------------------------------------------------------------------------------------ |
-| `issuer`                   | required        | Name shown in authenticator apps.                                                                            |
-| `verify_url`               | none            | Your page where a browser enters its code. OAuth callbacks redirect there.                                   |
+| `issuer`                   | required        | Name shown in authenticator apps. It cannot contain `:`.                                                     |
+| `verify_url`               | none            | Your page where a browser enters its code. OAuth callbacks redirect there. Required with providers.          |
 | `secret_keys`              | —               | Keys that encrypt TOTP secrets (AES-GCM). The first encrypts, all decrypt: add a new key first to rotate.    |
 | `encrypt`, `decrypt`       | —               | Your own functions instead of `secret_keys`, such as a KMS. `decrypt` returns `None` when it cannot decrypt. |
 | `require_for_providers`    | `True`          | Whether provider sign-ins (Google, GitHub, Apple, ...) are challenged too.                                   |
@@ -87,6 +87,34 @@ factors and recovery codes run one after the other. Any storage implementing the
 | `reauthentication_max_age` | `300`           | Seconds after a sign-in or `reauthenticate` during which 2FA settings may change, at most `86400`.           |
 | `totp_tolerance`           | `1`             | Time steps accepted either side of now.                                                                      |
 | `challenge_cookie`         | `mfa_challenge` | Cookie that carries a browser's challenge. HttpOnly.                                                         |
+
+`verify_url` is required when you configure providers, since a provider sign-in
+that needs a code is sent there: `CrossAuth` raises `ValueError` without it. The
+exception is `require_for_providers=False` without a `requires_mfa` of your own,
+which never challenges a provider sign-in.
+
+### Rotating the encryption keys
+
+Put the new key first in `secret_keys` and keep the old one after it. Once every
+process runs with the new key, encrypt the stored secrets again, from a script
+or a deploy step:
+
+```python
+result = auth.reencrypt_mfa_secrets()
+print(result.reencrypted, result.unreadable)
+```
+
+`reencrypted` counts the secrets it moved to the first key, and `unreadable`
+those that none of your keys reads, which it leaves as they are. The old key can
+then be dropped. Without this step, a secret the old key encrypted still moves
+to the new one the next time its authenticator's code is accepted, so each user
+moves over as they sign in.
+
+A secret that no key decrypts stops working. Its user's correct codes then
+answer `invalid_code` (their recovery codes still work), and each attempt logs a
+warning on the `cross_auth._mfa` logger with the factor's and the user's ID.
+Your own `encrypt` and `decrypt` rotate keys themselves; with them,
+`reencrypt_mfa_secrets()` decrypts every secret and encrypts it again.
 
 ### Which sign-ins are challenged
 
@@ -110,17 +138,68 @@ def requires_mfa(user, login_method: str | None) -> bool:
 auth = CrossAuth(..., requires_mfa=requires_mfa)
 ```
 
-Returning `True` for a user without a factor refuses the sign-in with
-`mfa_enrollment_required` (403), which is how you require 2FA for everyone.
+With 2FA on, a sign-in for a user your accounts storage does not return is
+refused with `access_denied` (403): neither rule can be asked about them.
+
+### Requiring 2FA
+
+Return `True` for a user without a factor and their sign-in waits while they set
+one up, so the rule is also how you require 2FA: for everyone, or for a role.
+Nothing is issued until their authenticator's first code checks out.
+
+```python
+def requires_mfa(user, login_method: str | None) -> bool:
+    return user.is_admin or auth.get_mfa_status_for(user.id).enabled
+```
+
+Such a sign-in raises `MFARequired` as any other does, with
+`enrollment_required=True` and no `methods`. Its challenge stands in for the
+session that turning 2FA on otherwise needs:
+
+1. Start the enrollment: `POST /mfa/totp/enroll`, or
+   `auth.start_totp_enrollment(request, challenge=...)`.
+2. Confirm it with the authenticator's first code: `POST /mfa/totp/confirm`, or
+   `auth.confirm_totp_enrollment(request, challenge=..., enrollment_id=..., code=...)`.
+   Show the recovery codes it returns.
+3. Finish the sign-in as you would with a code, without one: `POST /mfa/verify`,
+   `complete_mfa_login()` or `verify_mfa()`. Before step 2 they answer
+   `mfa_enrollment_required` (403).
+
+The routes take the challenge from the body's `challenge`, or from the HttpOnly
+challenge cookie that a provider sign-in sets. With the cookie they act for the
+browser's newest sign-in: the waiting one, unless a session signed in after it
+started. On your verify page, `auth.get_pending_mfa(request)` reads that cookie
+and says what to draw: `methods` for a code form, `enrollment_required` for the
+setup, and `enrolled` once only step 3 is left.
+
+- The three steps share the sign-in's `challenge_ttl`, 5 minutes by default.
+  When it runs out the user signs in again, and is asked for a code if step 2
+  was done.
+- Step 2 signs the user out of every session they have, as turning 2FA on from a
+  session does: those signed in without a second factor. It does so then, not at
+  step 3, so a user who leaves before finishing keeps none of them. The sign-in
+  holds no session yet, so its `session.revoke` hooks get the scope `"all"`.
+  Pass `revoke_other_sessions=False` to `confirm_totp_enrollment` to keep them.
+- The user needs a verified email, as when they turn 2FA on themselves; without
+  one, step 1 answers `email_not_verified`. Their sign-in cannot finish until
+  the email is verified, or `allow_unverified_email` is set.
+- Confirming a user's first factor ends their other sign-ins that are waiting to
+  set one up.
+- `user_can_authenticate` is asked at steps 1 and 2 as well as when the sign-in
+  finishes, so a user refused while it waits cannot turn 2FA on.
+- The password grant has no page to set 2FA up on: `/token` answers
+  `mfa_enrollment_required` (400) until the user has signed in from a browser.
 
 ## Turning 2FA on and off
 
-All of these act on the request's signed-in user. Enrolling, regenerating codes
-and removing a factor need a recent sign-in (`reauthentication_max_age`);
-otherwise they raise `reauthentication_required` (403) with the `methods` the
-user can confirm their identity with. A device login's session is never a recent
-sign-in, since it was approved from another session: it must `reauthenticate`
-first, with a password or a code. `reauthenticate` checks a password with the
+All of these act on the request's signed-in user; the two enrollment calls also
+act for a sign-in that must set up 2FA to finish (see
+[Requiring 2FA](#requiring-2fa)). Enrolling, regenerating codes and removing a
+factor need a recent sign-in (`reauthentication_max_age`); otherwise they raise
+`reauthentication_required` (403) with the `methods` the user can confirm their
+identity with. A device login's session is never a recent sign-in, since it was
+approved from another session: it must `reauthenticate` first, with a password
+or a code. `reauthenticate` checks a password with the
 [`password_hasher`](/docs/session-authentication#password-hashing) that sign-in
 uses, so an application with its own hasher needs nothing more for 2FA.
 
@@ -145,15 +224,15 @@ and a factor name has at most 255 characters.
 
 The router mounts the same operations as JSON routes:
 
-| Route                                  | Body                                                    | Answer                                                         |
-| -------------------------------------- | ------------------------------------------------------- | -------------------------------------------------------------- |
-| `GET /mfa`                             | —                                                       | `{"enabled", "factors", "recovery_codes_remaining"}`           |
-| `POST /reauthenticate`                 | `{"password"}`, `{"code"}` or `{"recovery_code"}`       | `{"authenticated_at", "expires_at"}`                           |
-| `POST /mfa/totp/enroll`                | `{"name"}` (optional)                                   | `{"enrollment_id", "secret", "otpauth_uri", "expires_at"}`     |
-| `POST /mfa/totp/confirm`               | `{"enrollment_id", "code"}`                             | 201 `{"factor", "recovery_codes"}`                             |
-| `POST /mfa/recovery-codes`             | —                                                       | `{"recovery_codes"}`                                           |
-| `POST /mfa/factors/{factor_id}/remove` | —                                                       | the new status                                                 |
-| `POST /mfa/verify`                     | `{"code"}` or `{"recovery_code"}`, optional `challenge` | sign-in finished: 303 to `next`, or `{"redirect_to"}` for JSON |
+| Route                                  | Body                                                                           | Answer                                                         |
+| -------------------------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------- |
+| `GET /mfa`                             | —                                                                              | `{"enabled", "factors", "recovery_codes_remaining"}`           |
+| `POST /reauthenticate`                 | `{"password"}`, `{"code"}` or `{"recovery_code"}`                              | `{"authenticated_at", "expires_at"}`                           |
+| `POST /mfa/totp/enroll`                | `{"name"}` (optional), optional `challenge`                                    | `{"enrollment_id", "secret", "otpauth_uri", "expires_at"}`     |
+| `POST /mfa/totp/confirm`               | `{"enrollment_id", "code"}`, optional `challenge`                              | 201 `{"factor", "recovery_codes"}`                             |
+| `POST /mfa/recovery-codes`             | —                                                                              | `{"recovery_codes"}`                                           |
+| `POST /mfa/factors/{factor_id}/remove` | —                                                                              | the new status                                                 |
+| `POST /mfa/verify`                     | `{"code"}` or `{"recovery_code"}`, neither after a setup; optional `challenge` | sign-in finished: 303 to `next`, or `{"redirect_to"}` for JSON |
 
 `POST /mfa/verify` finishes the sign-ins a browser waits on: your `login()`,
 provider sign-ins and OAuth clients' sign-ins. A bearer challenge finishes only
@@ -185,6 +264,8 @@ def login(request: Request, response: Response, form: LoginForm):
             "mfa_required": True,
             "challenge": required.challenge,
             "methods": required.methods,
+            # True: set 2FA up with the challenge first (see Requiring 2FA).
+            "enrollment_required": required.enrollment_required,
         }
     return {"ok": True}
 
@@ -200,8 +281,8 @@ def login_2fa(request: Request, response: Response, form: CodeForm):
     return {"ok": True}
 ```
 
-Pass exactly one of `code` and `recovery_code`. A wrong code costs one of the
-challenge's attempts.
+Pass exactly one of `code` and `recovery_code`, or neither for a sign-in that
+has set 2FA up. A wrong code costs one of the challenge's attempts.
 
 ### Bearer tokens
 
@@ -228,7 +309,9 @@ on as `mfa_method=`, or the user is asked for a code again (see
 `/token` with `grant_type=password` answers
 `403 {"error": "mfa_required", "mfa_token": ..., "methods": [...]}`. Finish with
 `grant_type=urn:cross-auth:grant-type:mfa`, `client_id`, `mfa_token` and `otp`
-(or `recovery_code`).
+(or `recovery_code`). For a user your `requires_mfa` asks 2FA of who has no
+factor it answers `400 {"error": "mfa_enrollment_required"}`: they set one up by
+signing in from a browser.
 
 ### Revoking sessions ends waiting sign-ins
 
@@ -251,9 +334,12 @@ gets `invalid_challenge`. Revoking one session (`revoke_session()`,
 
 ## Hooks
 
-- `mfa.challenge` (after): a sign-in started waiting for a code.
+- `mfa.challenge` (after): a sign-in started waiting for a code, or, with no
+  `methods`, to set 2FA up.
 - `mfa.verify` (after): every code check, with `purpose`, `method`, `success`,
-  `reason` and, for recovery codes, `recovery_codes_remaining`.
+  `reason` and, for recovery codes, `recovery_codes_remaining`. If a hook raises
+  for a sign-in's code that passed, the code stays spent and the sign-in keeps
+  its second factor: it finishes on its next try without another code.
 - `mfa.factor.create` and `mfa.factor.delete` (before can refuse; after).
 - `mfa.recovery_codes.regenerate` (after).
 - `AfterLoginEvent.mfa_method` and `SessionRecord.mfa_method` say which second
@@ -261,8 +347,9 @@ gets `invalid_challenge`. Revoking one session (`revoke_session()`,
 
 ## Security notes
 
-- Recovery codes are stored as SHA-256 hashes and work once. They can be shown
-  only when created.
+- Recovery codes have 16 characters (about 79 bits), written in four groups, and
+  work once. Only their SHA-256 hashes are stored, so they can be shown only
+  when created. Dashes, spaces and capitals do not matter when one is entered.
 - A TOTP code is never accepted twice: the last accepted time step is stored.
 - 2FA is checked only after the password matched, so it never reveals whether an
   account has 2FA.

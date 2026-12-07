@@ -61,8 +61,12 @@ def matching_step(
 
 
 def provisioning_uri(secret: str, *, issuer: str, account: str) -> str:
-    """The ``otpauth://`` URI that authenticator apps read from a QR code."""
-    label = quote(f"{issuer}:{account}", safe=":@")
+    """The ``otpauth://`` URI that authenticator apps read from a QR code.
+
+    Spaces are written ``%20``: some apps show a ``+`` as it is. The label's
+    one literal colon separates the issuer, which has none, from the account.
+    """
+    label = f"{quote(issuer, safe='')}:{quote(account, safe='@')}"
     query = urlencode(
         {
             "secret": secret,
@@ -70,6 +74,7 @@ def provisioning_uri(secret: str, *, issuer: str, account: str) -> str:
             "algorithm": "SHA1",
             "digits": DIGITS,
             "period": PERIOD,
-        }
+        },
+        quote_via=quote,
     )
     return f"otpauth://totp/{label}?{query}"

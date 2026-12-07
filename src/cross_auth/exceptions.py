@@ -27,6 +27,12 @@ class MFARequired(CrossAuthException):
     it is ``None`` until the layer that started the sign-in stores one.
     ``methods`` lists what the user can answer with: ``"totp"`` and, when
     they have codes left, ``"recovery_code"``.
+
+    ``enrollment_required`` is True when ``requires_mfa`` asks for a second
+    factor the user does not have yet. ``methods`` is then empty: the user
+    sets up an authenticator with the challenge
+    (``start_totp_enrollment(challenge=...)``), and the sign-in finishes
+    without another code.
     """
 
     def __init__(
@@ -37,6 +43,7 @@ class MFARequired(CrossAuthException):
         methods: list[str],
         challenge: str | None = None,
         revoked_marker: str | None = None,
+        enrollment_required: bool = False,
     ) -> None:
         super().__init__(
             "mfa_required",
@@ -46,6 +53,7 @@ class MFARequired(CrossAuthException):
         self.user_id = user_id
         self.login_method = login_method
         self.methods = methods
+        self.enrollment_required = enrollment_required
         self.challenge = challenge
         # Cross Auth's own: the user's 2FA revocation marker when the first
         # factor passed, which the challenge keeps.

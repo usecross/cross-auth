@@ -15,7 +15,7 @@ import logging
 import secrets
 from collections.abc import Collection
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any, Protocol, cast
 from urllib.parse import parse_qsl
 
@@ -42,10 +42,11 @@ from ._mfa import (
     ChallengeKind,
     MFARequired,
     MFAStatus,
+    ReauthenticationRequired,
     TotpConfirmation,
     TotpEnrollment,
 )
-from ._session import SessionMetadata, request_metadata
+from ._session import SessionMetadata, make_session_cookie, request_metadata
 from ._storage import SessionRecord, User
 from ._tokens import TokenIssueRequest
 from .exceptions import CrossAuthException
@@ -93,12 +94,32 @@ class MFASessions(Protocol):
         """End the user's other sessions once 2FA is turned on."""
         ...
 
+    def revoke_all(self, request: HTTPRequest, context: Context, user_id: str) -> None:
+        """End every session of the user whose sign-in just turned 2FA on.
+
+        That sign-in holds no session yet. Their sign-ins that are waiting
+        for a second factor are left alone: turning 2FA on ended the others,
+        and the one that did it goes on to finish.
+        """
+        ...
+
 
 class CrossAuthSessions:
-    """``MFASessions`` for Cross Auth's own cookie and bearer sessions."""
+    """``MFASessions`` for Cross Auth's own cookie and bearer sessions.
+
+    Made for one request: ``rolled_cookie`` is the session cookie to send
+    again when resolving the session extended a sliding one.
+    """
+
+    def __init__(self) -> None:
+        self.rolled_cookie: Cookie | None = None
 
     def current(self, request: HTTPRequest, context: Context) -> MFASession | None:
         resolved = context.resolve_current_session(request, load_user=True)
+        if resolved is not None and resolved.source == "cookie" and resolved.refreshed:
+            self.rolled_cookie = make_session_cookie(
+                resolved.token, context.session_config
+            )
         if resolved is None or resolved.user is None:
             return None
         return MFASession(
@@ -121,6 +142,32 @@ class CrossAuthSessions:
             request=request,
             mfa=context.mfa,
         )
+
+    def revoke_all(self, request: HTTPRequest, context: Context, user_id: str) -> None:
+        assert context.session_storage is not None
+        revoke_user_sessions(
+            user_id,
+            keep_session_id=None,
+            hooks=context.hooks,
+            session_storage=context.session_storage,
+            request=request,
+            # Not the waiting sign-ins: see MFASessions.revoke_all.
+            mfa=None,
+        )
+
+
+@dataclass(frozen=True)
+class PendingMFA:
+    """A sign-in waiting for its second factor, for the app's verify page."""
+
+    # How it can finish: "totp", and "recovery_code" while codes are left.
+    methods: list[str]
+    # The user has no authenticator and must set one up to finish: start and
+    # confirm a TOTP enrollment with the sign-in's challenge.
+    enrollment_required: bool = False
+    # The sign-in has its second factor: it set its authenticator up, or its
+    # code passed and a hook then failed. It finishes without a code.
+    enrolled: bool = False
 
 
 def require_mfa(context: Context) -> MFA:
@@ -254,6 +301,123 @@ def remove_mfa_factor(
     return require_mfa(context).remove_factor(
         current.user, factor_id, authenticated_at=authenticated_at(context, current)
     )
+
+
+# Setting up 2FA to finish a sign-in: the challenge stands in for a session.
+
+
+def get_pending_mfa(context: Context, token: str | None) -> PendingMFA | None:
+    """The sign-in ``token`` belongs to, or ``None`` when it has expired."""
+    mfa = require_mfa(context)
+    challenge = mfa.load_challenge(token) if token else None
+    if challenge is None:
+        return None
+    if challenge.passed is not None:
+        return PendingMFA(methods=[], enrolled=True)
+    state = mfa.status(challenge.user_id)
+    methods = sorted({factor.type for factor in state.factors})
+    if state.recovery_codes_remaining:
+        methods.append("recovery_code")
+    return PendingMFA(methods=methods, enrollment_required=challenge.enrollment)
+
+
+def _may_set_up(context: Context, token: str) -> Challenge:
+    """Ask ``user_can_authenticate`` about the user of the sign-in ``token``.
+
+    As finishing a sign-in does. One that sets 2FA up writes to the account
+    before it finishes: a user refused since their first factor passed must
+    not leave an authenticator on an account they may not sign in to.
+    Returns the sign-in's challenge.
+    """
+    challenge = require_mfa(context).load_challenge(token)
+    if challenge is None:
+        raise _invalid_challenge()
+    context.check_user_id_can_authenticate(challenge.user_id)
+    return challenge
+
+
+def start_challenge_enrollment(
+    context: Context, token: str, *, name: str | None = None
+) -> TotpEnrollment:
+    _may_set_up(context, token)
+    return require_mfa(context).start_challenge_enrollment(token, name=name)
+
+
+def confirm_challenge_enrollment(
+    request: HTTPRequest,
+    context: Context,
+    sessions: MFASessions,
+    token: str,
+    *,
+    enrollment_id: str,
+    code: str,
+    revoke_other_sessions: bool = True,
+) -> TotpConfirmation:
+    """Store the authenticator a waiting sign-in set up, turning 2FA on.
+
+    Then, as when a session turns it on, the user's sessions end: they
+    signed in without a second factor. Now, not when the sign-in finishes,
+    so that leaving before then keeps none of them. The sign-in holds no
+    session yet, so every one ends.
+    """
+    user_id = _may_set_up(context, token).user_id
+    confirmation = require_mfa(context).confirm_challenge_enrollment(
+        token, enrollment_id=enrollment_id, code=code
+    )
+    if revoke_other_sessions:
+        # The factor and its recovery codes are stored by now: a refused or
+        # failed revocation must not keep the codes from the user.
+        try:
+            sessions.revoke_all(request, context, user_id)
+        except Exception:
+            logger.exception("Could not sign out other sessions after enabling 2FA")
+    return confirmation
+
+
+def _enrolling_sign_in(
+    request: HTTPRequest,
+    context: Context,
+    sessions: MFASessions,
+    fields: dict[str, Any],
+) -> tuple[MFASession | None, str]:
+    """Who an enrollment request acts for: a session, or a waiting sign-in.
+
+    Returns the session, or ``None`` and the sign-in's challenge. A
+    ``challenge`` in the body names the sign-in outright. Without one it is
+    the browser's newest sign-in: see ``enrolling_challenge``.
+    """
+    token = _optional_str(fields, "challenge")
+    if token is not None:
+        return None, token
+    current = sessions.current(request, context)
+    token = enrolling_challenge(
+        context, request.cookies.get(require_mfa(context).challenge_cookie), current
+    )
+    if token is not None:
+        return None, token
+    if current is None:
+        raise _unauthorized()
+    return current, ""
+
+
+def enrolling_challenge(
+    context: Context, token: str | None, current: MFASession | None
+) -> str | None:
+    """``token`` if an enrollment request without a named sign-in is for it.
+
+    ``token`` is the browser's challenge cookie, which a page cannot read to
+    name, and ``current`` its session. The request is for the cookie's
+    sign-in when that is waiting to set up 2FA and is the browser's newest:
+    nobody is signed in, or they signed in before it started, and its verify
+    page is where the browser is now. A session that signed in since is the
+    newer one, and the waiting sign-in was abandoned.
+    """
+    challenge = require_mfa(context).load_challenge(token) if token else None
+    if challenge is None or not challenge.enrollment or challenge.passed:
+        return None
+    if current is not None and _aware(current.signed_in_at) > challenge.started_at:
+        return None
+    return token
 
 
 # Challenges ----------------------------------------------------------------
@@ -479,9 +643,11 @@ def _complete(
             Response(
                 status_code=200,
                 body=json.dumps(body),
+                # As /token's other successes: RFC 6749, section 5.1.
                 headers={
                     "Content-Type": "application/json",
                     "Cache-Control": "no-store",
+                    "Pragma": "no-cache",
                 },
             ),
             token=issued.token,
@@ -551,7 +717,7 @@ def _complete(
             Response,
             login.login(
                 user,
-                response=Response.redirect(next_url),
+                response=_navigate(request, next_url, []),
                 login_method=challenge.login_method or "",
                 mfa_method=method,
             ),
@@ -598,11 +764,10 @@ def read_fields(request: HTTPRequest) -> dict[str, Any]:
     """A JSON object or form body as a dict; empty when there is none."""
     content_type = request.content_type or ""
     if "json" in content_type:
-        body = request.body
-        if not body:
-            return {}
         try:
-            value = json.loads(body)
+            # Read here: an adapter may decode the body as it returns it.
+            body = request.body
+            value = json.loads(body) if body else {}
         except (ValueError, UnicodeDecodeError) as error:
             raise CrossAuthException("invalid_request", "Invalid JSON body") from error
         if not isinstance(value, dict):
@@ -651,9 +816,10 @@ def error_response(error: CrossAuthException) -> Response:
     body: dict[str, Any] = {"error": error.error}
     if error.error_description:
         body["error_description"] = error.error_description
-    methods = getattr(error, "methods", None)
-    if methods is not None:
-        body["methods"] = methods
+    if isinstance(error, (MFARequired, ReauthenticationRequired)):
+        body["methods"] = error.methods
+    if isinstance(error, MFARequired):
+        body["enrollment_required"] = error.enrollment_required
     return Response(
         status_code=error.status_code,
         body=json.dumps(body),
@@ -697,13 +863,19 @@ def reauthenticate_handler(
 def enroll_handler(
     request: HTTPRequest, context: Context, sessions: MFASessions
 ) -> Response:
-    """POST /mfa/totp/enroll — a new secret, waiting for its first code."""
+    """POST /mfa/totp/enroll — a new secret, waiting for its first code.
+
+    For the signed-in user, or for a sign-in that must set up 2FA to finish:
+    its ``challenge`` in the body, or the challenge cookie.
+    """
     try:
-        current = require_session(request, context, sessions)
         fields = read_fields(request)
-        enrollment = start_totp_enrollment(
-            context, current, name=_optional_str(fields, "name")
-        )
+        name = _optional_str(fields, "name")
+        current, token = _enrolling_sign_in(request, context, sessions, fields)
+        if current is None:
+            enrollment = start_challenge_enrollment(context, token, name=name)
+        else:
+            enrollment = start_totp_enrollment(context, current, name=name)
         return json_response(enrollment.to_json())
     except CrossAuthException as error:
         return error_response(error)
@@ -712,18 +884,35 @@ def enroll_handler(
 def confirm_handler(
     request: HTTPRequest, context: Context, sessions: MFASessions
 ) -> Response:
-    """POST /mfa/totp/confirm — store the factor once its first code checks out."""
+    """POST /mfa/totp/confirm — store the factor once its first code checks out.
+
+    A user's first factor signs them out of their other sessions. A sign-in
+    that set up 2FA this way (see ``enroll_handler``) then finishes at
+    ``POST /mfa/verify`` without a code.
+    """
     try:
-        current = require_session(request, context, sessions)
         fields = read_fields(request)
-        confirmation = confirm_totp_enrollment(
-            request,
-            context,
-            sessions,
-            current,
-            enrollment_id=_required_str(fields, "enrollment_id"),
-            code=_required_str(fields, "code"),
-        )
+        enrollment_id = _required_str(fields, "enrollment_id")
+        code = _required_str(fields, "code")
+        current, token = _enrolling_sign_in(request, context, sessions, fields)
+        if current is None:
+            confirmation = confirm_challenge_enrollment(
+                request,
+                context,
+                sessions,
+                token,
+                enrollment_id=enrollment_id,
+                code=code,
+            )
+        else:
+            confirmation = confirm_totp_enrollment(
+                request,
+                context,
+                sessions,
+                current,
+                enrollment_id=enrollment_id,
+                code=code,
+            )
         return json_response(confirmation.to_json(), status_code=201)
     except CrossAuthException as error:
         return error_response(error)
@@ -766,6 +955,7 @@ def verify_handler(
 
     The challenge comes from the body's ``challenge`` or the challenge
     cookie. Form posts that fail go back to ``verify_url`` with ``?error=``.
+    A sign-in that set up its authenticator takes no code.
     """
     mfa = require_mfa(context)
     fields: dict[str, Any] = {}
@@ -796,7 +986,3 @@ def verify_handler(
             redirect.status_code = 303
             return redirect
         return error_response(error)
-
-
-def expires_in(seconds: int) -> datetime:
-    return datetime.now(tz=timezone.utc) + timedelta(seconds=seconds)

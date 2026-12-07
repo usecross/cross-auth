@@ -6,10 +6,12 @@ held back by the ``user_logged_in`` guard; provider sign-ins by core.
 
 from __future__ import annotations
 
+import json
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from io import StringIO
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -18,6 +20,8 @@ from asgiref.sync import async_to_sync
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.base_user import AbstractBaseUser
+from django.core.exceptions import PermissionDenied
+from django.core.management import CommandError, call_command
 from django.db import OperationalError, connection, connections, models, transaction
 from django.db.models import QuerySet
 from django.dispatch import Signal
@@ -28,15 +32,19 @@ from cross_auth import _totp
 from cross_auth._mfa import _Cipher, hash_recovery_code
 from cross_auth.django import signals
 from cross_auth.django.checks import check_mfa_setup, check_settings
-from cross_auth.django.mfa import _revoke_challenges
+from cross_auth.django import storage as django_storage
+from cross_auth.django.mfa import _revoke_challenges, reencrypt_mfa_secrets
 from cross_auth.django.models import MFAFactor, RecoveryCode, Session
 from cross_auth.django.storage import DjangoMFAStorage
 from cross_auth.django.test import login_with_mfa
 from cross_auth.django.views import mfa_secret_keys
 
+from . import clients
 from . import settings as test_settings
+from .clients import SPA_REDIRECT
 from .fake_google import Account, FakeGoogle
 from .support import connect, csrf_post, sign_in, whoami
+from .test_oauth_server import Pkce, authorization_codes, authorize, exchange, row_of
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -260,6 +268,7 @@ def test_a_json_login_gets_mfa_required(client: Client) -> None:
         "error": "mfa_required",
         "error_description": "Two-factor authentication is required",
         "methods": ["totp"],
+        "enrollment_required": False,
         "verify_url": "/auth/mfa/verify",
     }
     assert whoami(client)["authenticated"] is False
@@ -451,7 +460,7 @@ def test_provider_sign_in_waits_for_the_code(
     assert all(s.user_id is None for s in stored_sessions())
 
     verified = csrf_post(client, "/auth/mfa/verify", {"code": code()})
-    assert verified.status_code == 302
+    assert verified.status_code == 303
     assert verified["Location"] == "/"
     me = whoami(client)
     assert me["user_id"] == str(user.pk)
@@ -638,17 +647,384 @@ def test_enrolling_needs_a_verified_email(client: Client) -> None:
     assert response.json()["error"] == "email_not_verified"
 
 
-def test_requires_mfa_refuses_staff_without_a_factor(client: Client) -> None:
-    make_user()
+def everyone(user: AbstractBaseUser, login_method: str | None) -> bool:
+    return True
+
+
+def only_person(user: AbstractBaseUser, login_method: str | None) -> bool:
+    return user.get_username().startswith("person@")
+
+
+def _requiring(rule: str = "everyone", **mfa: Any) -> override_settings:
+    """A rule that asks for 2FA, of users whose email no provider verified too."""
+    return _mfa_settings(
+        requires_mfa=f"tests.django.test_mfa.{rule}",
+        **{"allow_unverified_email": True, **mfa},
+    )
+
+
+def test_a_login_the_rule_asks_2fa_of_sets_it_up_on_the_verify_page(
+    client: Client, received: list[tuple[str, dict[str, Any]]]
+) -> None:
+    """Not a refusal: a user who cannot sign in could never set 2FA up."""
+    user = make_user()
+    elsewhere = Client()
+    elsewhere.force_login(user)  # before the rule
+    with _requiring():
+        response = password_login(client)
+        assert response.status_code == 303
+        assert response["Location"] == "/auth/mfa/verify?next=%2Fprivate%2F"
+        assert whoami(client)["authenticated"] is False
+
+        page = client.get(response["Location"])
+        assert page.status_code == 200
+        shown = page.context["enrollment"]
+        assert shown.secret in page.content.decode()
+        assert not MFAFactor.objects.exists()
+
+        # There is no code to give yet, and the login does not finish without.
+        early = csrf_post(client, "/auth/mfa/verify", {"next": "/private/"})
+        assert early.status_code == 403
+        assert early.context["error"] == "mfa_enrollment_required"
+        assert whoami(client)["authenticated"] is False
+
+        wrong = csrf_post(
+            client,
+            "/auth/mfa/verify",
+            {"enrollment_id": shown.enrollment_id, "code": "000000"},
+        )
+        assert wrong.status_code == 400
+        assert wrong.context["error"] == "invalid_code"
+        # The same key again: it is in the user's authenticator app by now.
+        assert wrong.context["enrollment"].secret == shown.secret
+
+        confirmed = csrf_post(
+            client,
+            "/auth/mfa/verify",
+            {
+                "enrollment_id": shown.enrollment_id,
+                "code": code(shown.secret),
+                "next": "/private/",
+            },
+        )
+        assert confirmed.status_code == 200
+        codes = confirmed.context["recovery_codes"]
+        assert len(codes) == 10 and codes[0] in confirmed.content.decode()
+        assert MFAFactor.objects.get().user_id == user.pk
+        # Still nobody is signed in here. The session from before 2FA is
+        # signed out now, not when the login finishes: it may never do.
+        assert whoami(client)["authenticated"] is False
+        assert whoami(elsewhere)["authenticated"] is False
+
+        done = csrf_post(client, "/auth/mfa/verify", {"next": "/private/"})
+        assert (done.status_code, done["Location"]) == (303, "/private/")
+        assert whoami(client)["user_id"] == str(user.pk)
+        assert client.get("/verified/").status_code == 200
+
+        assert [name for name, _ in received] == [
+            "mfa_verification_failed",  # the wrong first code
+            "mfa_factor_added",
+            "mfa_verified",
+        ]
+        assert received[1][1]["enabled_mfa"] is True
+        assert received[2][1]["method"] == "totp"
+
+        # From now on a login owes the authenticator's code.
+        later = Client(enforce_csrf_checks=True)
+        assert password_login(later).status_code == 303
+        assert later.get("/auth/mfa/verify").context["enrollment"] is None
+        assert (
+            csrf_post(later, "/auth/mfa/verify").context["error"] == "invalid_request"
+        )
+
+
+def test_setting_2fa_up_at_sign_in_needs_a_verified_email_by_default(
+    client: Client,
+) -> None:
+    """As turning it on from a session does: see ``allow_unverified_email``."""
+    user = make_user()
     with _mfa_settings(requires_mfa="tests.django.test_mfa.everyone"):
         response = password_login(client)
-    assert response.status_code == 303
-    assert response["Location"] == "/auth/mfa/verify?error=mfa_enrollment_required"
+        assert response["Location"] == "/auth/mfa/verify?next=%2Fprivate%2F"
+
+        page = client.get(response["Location"])
+        assert page.context["error"] == "email_not_verified"
+        assert page.context["enrollment"] is None
+        assert whoami(client)["authenticated"] is False
+
+        connect(user)  # a provider verified person@example.com
+        assert client.get(response["Location"]).context["enrollment"] is not None
+
+
+def test_a_json_client_sets_2fa_up_with_the_logins_cookie(client: Client) -> None:
+    user = make_user()
+    elsewhere = Client()
+    elsewhere.force_login(user)  # before the rule
+    login_required = [*MFA_MIDDLEWARE]
+    login_required.insert(
+        login_required.index("cross_auth.django.mfa.MFAMiddleware"),
+        "django.contrib.auth.middleware.LoginRequiredMiddleware",
+    )
+    client.get("/")  # sets the CSRF cookie
+    with _requiring(), override_settings(MIDDLEWARE=login_required):
+        paused = client.post(
+            "/api/login",
+            {"username": "person@example.com", "password": PASSWORD},
+            headers={
+                "Accept": "application/json",
+                "X-CSRFToken": client.cookies["csrftoken"].value,
+            },
+        )
+        assert paused.status_code == 401
+        assert (paused.json()["methods"], paused.json()["enrollment_required"]) == (
+            [],
+            True,
+        )
+
+        headers = {"X-CSRFToken": client.cookies["csrftoken"].value}
+        started = client.post(
+            "/auth/mfa/totp/enroll",
+            {},
+            content_type="application/json",
+            headers=headers,
+        )
+        assert started.status_code == 200, started.content
+        confirmed = client.post(
+            "/auth/mfa/totp/confirm",
+            {
+                "enrollment_id": started.json()["enrollment_id"],
+                "code": code(started.json()["secret"]),
+            },
+            content_type="application/json",
+            headers=headers,
+        )
+        assert confirmed.status_code == 201, confirmed.content
+        assert len(confirmed.json()["recovery_codes"]) == 10
+        assert MFAFactor.objects.get().user_id == user.pk
+        assert not Session.objects.filter(user=user, revoked_at__isnull=True).exists()
+
+        done = client.post(
+            "/auth/mfa/verify", {}, content_type="application/json", headers=headers
+        )
+        assert done.status_code == 200, done.content
+        assert done.json() == {"redirect_to": settings.LOGIN_REDIRECT_URL}
+        assert client.get("/verified/").status_code == 200
+
+    # Without a login waiting to set 2FA up, the views want a session.
+    anonymous = Client(enforce_csrf_checks=True)
+    assert _json_post(anonymous, "/auth/mfa/totp/enroll", {}).status_code == 401
+
+
+def test_a_provider_sign_in_sets_2fa_up_on_the_verify_page(
+    client: Client, google: FakeGoogle
+) -> None:
+    user = make_user()
+    connect(user)
+    elsewhere = Client()
+    elsewhere.force_login(user)  # before the rule
+    with _mfa_settings(requires_mfa="tests.django.test_mfa.everyone"):
+        response = sign_in(client, google, Account(email="person@example.com"))
+        assert response["Location"] == "/auth/mfa/verify"
+        assert whoami(client)["authenticated"] is False
+
+        shown = client.get("/auth/mfa/verify").context["enrollment"]
+        confirmed = csrf_post(
+            client,
+            "/auth/mfa/verify",
+            {"enrollment_id": shown.enrollment_id, "code": code(shown.secret)},
+        )
+        assert len(confirmed.context["recovery_codes"]) == 10
+        assert whoami(elsewhere)["authenticated"] is False
+        # A reload of the page has only the last step left.
+        assert client.get("/auth/mfa/verify").context["enrolled"] is True
+
+        done = csrf_post(client, "/auth/mfa/verify")
+        assert (done.status_code, done["Location"]) == (303, "/")
+        assert whoami(client)["user_id"] == str(user.pk)
+        [session] = [s for s in stored_sessions() if s.revoked_at is None]
+        assert (session.login_method, session.mfa_method) == ("google", "totp")
+
+
+def _set_up_by_json(client: Client) -> None:
+    """Set up an authenticator through the JSON views, without naming anyone."""
+    started = _json_post(client, "/auth/mfa/totp/enroll", {})
+    assert started.status_code == 200, started.content
+    confirmed = _json_post(
+        client,
+        "/auth/mfa/totp/confirm",
+        {
+            "enrollment_id": started.json()["enrollment_id"],
+            "code": code(started.json()["secret"]),
+        },
+    )
+    assert confirmed.status_code == 201, confirmed.content
+
+
+def test_a_sign_in_that_sets_2fa_up_comes_before_an_older_session(
+    client: Client, google: FakeGoogle
+) -> None:
+    """Its verify page is where the browser is, and cannot name the cookie."""
+    signed_in = make_user("other@example.com")
+    arriving = make_user()
+    connect(arriving)
+    client.force_login(signed_in)
+    with _requiring("only_person"):
+        response = sign_in(client, google, Account(email="person@example.com"))
+        assert response["Location"] == "/auth/mfa/verify"
+
+        _set_up_by_json(client)
+
+    assert MFAFactor.objects.get().user_id == arriving.pk
+
+
+def test_a_session_comes_before_a_sign_in_abandoned_before_it(client: Client) -> None:
+    """The settings page of who is signed in now sets 2FA up for them."""
+    abandoned = make_user()
+    signed_in = make_user("other@example.com")
+    with _requiring("only_person"):
+        assert password_login(client).status_code == 303
+        assert whoami(client)["authenticated"] is False
+        response = password_login(client, email="other@example.com")
+        assert response["Location"] == "/private/"
+        assert whoami(client)["user_id"] == str(signed_in.pk)
+
+        _set_up_by_json(client)
+
+    assert MFAFactor.objects.get().user_id == signed_in.pk
+    assert not MFAFactor.objects.filter(user=abandoned).exists()
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_an_apps_own_verify_page_sets_2fa_up_with_the_functions(
+    client: Client, keep: bool
+) -> None:
+    user = make_user()
+    elsewhere = Client()
+    elsewhere.force_login(user)  # before the rule
+    with _requiring(verify_url="own_verify"):
+        waiting = password_login(client)
+        assert waiting["Location"] == "/sign-in/code/?next=%2Fprivate%2F"
+        assert client.get(waiting["Location"]).json()["methods"] == []
+
+        started = csrf_post(client, "/sign-in/code/").json()
+        confirmed = csrf_post(
+            client,
+            "/sign-in/code/",
+            {
+                "enrollment_id": started["enrollment_id"],
+                "code": code(started["secret"]),
+                # The page's choice: revoke_other_sessions=False.
+                **({"keep_sessions": "1"} if keep else {}),
+            },
+        ).json()
+        assert len(confirmed["recovery_codes"]) == 10
+        assert confirmed["enrolled"] is True
+        assert MFAFactor.objects.get().user_id == user.pk
+        assert whoami(client)["authenticated"] is False
+        assert whoami(elsewhere)["authenticated"] is keep
+
+        done = csrf_post(client, "/auth/mfa/verify", {"next": "/private/"})
+        assert (done.status_code, done["Location"]) == (303, "/private/")
+        assert whoami(client)["user_id"] == str(user.pk)
+        # Finishing changes nothing for the session from before 2FA.
+        assert whoami(elsewhere)["authenticated"] is keep
+
+    # Without a sign-in waiting to set 2FA up, the functions want a session.
+    anonymous = Client(enforce_csrf_checks=True)
+    with _mfa_settings(verify_url="own_verify"):
+        refused = csrf_post(anonymous, "/sign-in/code/")
+    assert (refused.status_code, refused.json()["error"]) == (401, "unauthorized")
+
+
+def test_an_apps_own_verify_page_sees_no_sign_in_abandoned_before_a_session(
+    client: Client,
+) -> None:
+    """The functions would set 2FA up for who is signed in now, not for it."""
+    make_user()
+    signed_in = make_user("other@example.com")
+    with _requiring("only_person", verify_url="own_verify"):
+        waiting = password_login(client)
+        assert client.get(waiting["Location"]).json()["methods"] == []
+
+        response = password_login(client, email="other@example.com")
+        assert response["Location"] == "/private/"
+        assert whoami(client)["user_id"] == str(signed_in.pk)
+
+        assert client.get("/sign-in/code/").json()["methods"] is None
+
+
+def test_a_user_refused_while_setting_2fa_up_cannot_turn_it_on(
+    client: Client,
+) -> None:
+    """The rule is asked before the setup writes to the account, not only as
+    the login finishes."""
+    user = make_user()
+    with _requiring():
+        location = password_login(client)["Location"]
+        shown = client.get(location).context["enrollment"]
+        get_user_model().objects.filter(pk=user.pk).update(is_active=False)
+
+        confirmed = csrf_post(
+            client,
+            "/auth/mfa/verify",
+            {"enrollment_id": shown.enrollment_id, "code": code(shown.secret)},
+        )
+        assert confirmed.status_code == 403
+        assert confirmed.context["error"] == "access_denied"
+        assert confirmed.context["recovery_codes"] is None
+
+        page = client.get(location)
+        assert page.context["error"] == "access_denied"
+        assert page.context["enrollment"] is None
+        started = _json_post(client, "/auth/mfa/totp/enroll", {})
+        assert (started.status_code, started.json()["error"]) == (
+            403,
+            "access_denied",
+        )
+
+    assert not MFAFactor.objects.exists()
     assert whoami(client)["authenticated"] is False
 
 
-def everyone(user: AbstractBaseUser, login_method: str | None) -> bool:
-    return True
+def test_setting_2fa_up_at_sign_in_keeps_the_codes_when_sign_out_is_refused(
+    client: Client,
+) -> None:
+    user = make_user()
+    elsewhere = Client()
+    elsewhere.force_login(user)  # before the rule
+
+    def refuse(sender: object, **kwargs: Any) -> None:
+        raise PermissionDenied("Not now")
+
+    signals.before_session_revoke.connect(refuse, weak=False)
+    try:
+        with _requiring():
+            location = password_login(client)["Location"]
+            shown = client.get(location).context["enrollment"]
+            confirmed = csrf_post(
+                client,
+                "/auth/mfa/verify",
+                {"enrollment_id": shown.enrollment_id, "code": code(shown.secret)},
+            )
+            assert len(confirmed.context["recovery_codes"]) == 10
+            assert whoami(elsewhere)["user_id"] == str(user.pk)
+            # The login still finishes.
+            done = csrf_post(client, "/auth/mfa/verify")
+            assert done.status_code == 303
+            assert whoami(client)["user_id"] == str(user.pk)
+    finally:
+        signals.before_session_revoke.disconnect(refuse)
+
+
+def test_login_with_mfa_signs_in_a_user_the_rule_asks_2fa_of() -> None:
+    user = make_user()
+    client = Client()
+    with _requiring():
+        client.force_login(user)
+        assert whoami(client)["authenticated"] is False
+
+        login_with_mfa(client, user)
+        assert whoami(client)["user_id"] == str(user.pk)
 
 
 def test_views_are_not_found_without_mfa(client: Client) -> None:
@@ -721,7 +1097,7 @@ def test_verify_works_with_atomic_requests(
 
     verified = csrf_post(client, "/auth/mfa/verify", {"code": code()})
 
-    assert verified.status_code == 302
+    assert verified.status_code == 303
     assert whoami(client)["user_id"] == str(user.pk)
 
 
@@ -939,3 +1315,338 @@ def test_a_code_checked_in_a_transaction_does_not_deadlock_another_change(
         thread.join(timeout=30)
 
     assert outcomes == {"code": "ok", "competitor": "ok"}
+
+
+def _json_post(client: Client, path: str, body: Any) -> Any:
+    client.get("/")
+    return client.post(
+        path,
+        body if isinstance(body, bytes) else json.dumps(body),
+        content_type="application/json",
+        headers={"X-CSRFToken": client.cookies["csrftoken"].value},
+    )
+
+
+def test_a_json_body_that_is_not_utf_8_is_a_bad_request(client: Client) -> None:
+    user = make_user()
+    add_totp(user)
+    password_login(client)
+
+    response = _json_post(client, "/auth/mfa/verify", b"\xff")
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_request"
+
+
+def test_a_json_client_finishes_a_provider_sign_in_with_json(
+    client: Client, google: FakeGoogle
+) -> None:
+    """Not with a redirect, which fetch() would follow to an HTML page."""
+    user = make_user("person@gmail.com")
+    connect(user)
+    add_totp(user)
+    sign_in(client, google, Account(email="person@gmail.com"))
+
+    verified = _json_post(client, "/auth/mfa/verify", {"code": code()})
+
+    assert verified.status_code == 200
+    assert verified.json() == {"redirect_to": "/"}
+    assert whoami(client)["user_id"] == str(user.pk)
+
+
+@pytest.mark.parametrize(
+    ("next_url", "redirect_to"),
+    [
+        ("/private/", "/private/"),
+        # Another site's URL, and anything that is not a string, are dropped.
+        ("https://elsewhere.example/", "/"),
+        (["/private/"], "/"),
+    ],
+)
+def test_a_json_client_names_where_to_go_next(
+    client: Client, next_url: Any, redirect_to: str
+) -> None:
+    user = make_user()
+    add_totp(user)
+    password_login(client)
+
+    verified = _json_post(
+        client, "/auth/mfa/verify", {"code": code(), "next": next_url}
+    )
+
+    assert verified.status_code == 200
+    assert verified.json() == {"redirect_to": redirect_to}
+    assert whoami(client)["user_id"] == str(user.pk)
+
+
+def test_a_verify_page_with_a_query_string_keeps_it(client: Client) -> None:
+    user = make_user()
+    add_totp(user)
+
+    with _mfa_settings(verify_url="/sign-in/code/?step=code"):
+        waiting = password_login(client)
+        assert waiting["Location"] == "/sign-in/code/?step=code&next=%2Fprivate%2F"
+        assert client.get(waiting["Location"]).json()["next"] == "/private/"
+        assert client.get("/auth/mfa/verify?next=/private/")["Location"] == (
+            "/sign-in/code/?step=code&next=/private/"
+        )
+
+        wrong = csrf_post(
+            client, "/auth/mfa/verify", {"code": "000000", "next": "/private/"}
+        )
+        assert wrong["Location"] == (
+            "/sign-in/code/?step=code&error=invalid_code&next=%2Fprivate%2F"
+        )
+        page = client.get(wrong["Location"]).json()
+        assert (page["error"], page["next"]) == ("invalid_code", "/private/")
+
+
+def test_a_login_through_a_request_wrapper_waits_for_the_code(client: Client) -> None:
+    """Django REST framework hands ``login()`` its own request object."""
+    user = make_user()
+    add_totp(user)
+    client.get("/")
+
+    response = client.post(
+        "/api/wrapped-login",
+        {"username": "person@example.com", "password": PASSWORD},
+        headers={
+            "Accept": "application/json",
+            "X-CSRFToken": client.cookies["csrftoken"].value,
+        },
+    )
+
+    assert response.status_code == 401
+    assert response.json()["error"] == "mfa_required"
+    assert "mfa_challenge" in response.cookies
+    assert whoami(client)["authenticated"] is False
+    user.refresh_from_db()
+    assert user.last_login is None
+
+    verified = _json_post(client, "/auth/mfa/verify", {"code": code()})
+    assert verified.status_code == 200
+    assert whoami(client)["user_id"] == str(user.pk)
+
+
+def test_last_login_waits_for_the_code_whichever_app_is_ready_first(
+    client: Client,
+) -> None:
+    """With cross_auth.django listed first, Django connects its receiver later."""
+    from django.apps import apps
+
+    user = make_user()
+    add_totp(user)
+    apps.get_app_config("auth").ready()
+    try:
+        password_login(client)
+        user.refresh_from_db()
+        assert user.last_login is None
+
+        csrf_post(client, "/auth/mfa/verify", {"code": code()})
+        user.refresh_from_db()
+        assert user.last_login is not None
+    finally:
+        apps.get_app_config("cross_auth").ready()
+
+
+def test_a_secret_under_a_fallback_key_moves_to_the_secret_key(
+    client: Client, caplog: pytest.LogCaptureFixture
+) -> None:
+    """So the fallback can be removed once its users have signed in."""
+    user = make_user()
+    add_totp(user)
+    [before] = MFAFactor.objects.values_list("data", flat=True)
+    old_key = settings.SECRET_KEY
+
+    with override_settings(
+        SECRET_KEY="a new secret key", SECRET_KEY_FALLBACKS=[old_key]
+    ):
+        password_login(client)
+        verified = csrf_post(client, "/auth/mfa/verify", {"code": code()})
+        assert verified.status_code == 303
+
+    [after] = MFAFactor.objects.values_list("data", flat=True)
+    assert after["secret"] != before["secret"]
+    with override_settings(SECRET_KEY="a new secret key", SECRET_KEY_FALLBACKS=[]):
+        current = _Cipher({"secret_keys": mfa_secret_keys()})
+        assert current.decrypt(after["secret"]) == SECRET
+        assert current.decrypt(before["secret"]) is None
+    assert not [r for r in caplog.records if r.name == "cross_auth._mfa"]
+
+
+def test_a_receiver_that_raises_does_not_take_the_code_back(client: Client) -> None:
+    """The recovery code is spent: the verify page lets the login finish."""
+    user = make_user()
+    add_totp(user, codes=["aaaa-bbbb-cccc-dddd"])
+    failures = iter([RuntimeError("the audit log is down")])
+
+    def audit(sender: object, **kwargs: Any) -> None:
+        error = next(failures, None)
+        if error is not None:
+            raise error
+
+    signals.recovery_code_used.connect(audit, weak=False)
+    try:
+        password_login(client)
+        with pytest.raises(RuntimeError, match="audit log"):
+            csrf_post(
+                client, "/auth/mfa/verify", {"recovery_code": "aaaa-bbbb-cccc-dddd"}
+            )
+        assert whoami(client)["authenticated"] is False
+
+        page = client.get("/auth/mfa/verify")
+        assert page.context["enrolled"] is True
+        assert "recovery_code" not in page.content.decode()
+        finished = csrf_post(client, "/auth/mfa/verify")
+    finally:
+        signals.recovery_code_used.disconnect(audit)
+
+    assert finished.status_code == 303
+    assert whoami(client)["authenticated"] is True
+    assert RecoveryCode.objects.filter(used_at__isnull=True).count() == 0
+
+
+def test_the_command_moves_every_secret_to_the_secret_key(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """So the fallback can be removed at once, not at each user's next code."""
+    add_totp(make_user())
+    add_totp(make_user(email="second@example.com"))
+    before = list(MFAFactor.objects.order_by("pk").values_list("data", flat=True))
+    old_key = settings.SECRET_KEY
+    # More factors than one read brings back.
+    monkeypatch.setattr(django_storage, "_REWRITE_BATCH", 1)
+    out, err = StringIO(), StringIO()
+
+    with override_settings(
+        SECRET_KEY="a new secret key", SECRET_KEY_FALLBACKS=[old_key]
+    ):
+        call_command("reencrypt_mfa_secrets", stdout=out, stderr=err)
+        again = reencrypt_mfa_secrets()
+
+    assert (out.getvalue(), err.getvalue()) == ("Re-encrypted 2 secret(s).\n", "")
+    assert (again.reencrypted, again.unreadable) == (0, 0)
+    after = list(MFAFactor.objects.order_by("pk").values_list("data", flat=True))
+    with override_settings(SECRET_KEY="a new secret key", SECRET_KEY_FALLBACKS=[]):
+        current = _Cipher({"secret_keys": mfa_secret_keys()})
+        assert [current.decrypt(data["secret"]) for data in after] == [SECRET, SECRET]
+        assert [current.decrypt(data["secret"]) for data in before] == [None, None]
+    assert not [r for r in caplog.records if r.name == "cross_auth._mfa"]
+
+
+def test_the_command_reports_secrets_no_key_reads(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    add_totp(make_user())
+    [before] = MFAFactor.objects.values_list("data", flat=True)
+    out, err = StringIO(), StringIO()
+
+    with override_settings(SECRET_KEY="a new secret key", SECRET_KEY_FALLBACKS=[]):
+        call_command("reencrypt_mfa_secrets", stdout=out, stderr=err)
+
+    assert out.getvalue() == "Re-encrypted 0 secret(s).\n"
+    assert "1 secret(s) could not be read" in err.getvalue()
+    assert list(MFAFactor.objects.values_list("data", flat=True)) == [before]
+    [warning] = [r for r in caplog.records if r.name == "cross_auth._mfa"]
+    assert SECRET not in warning.getMessage()
+
+
+def test_the_command_needs_2fa() -> None:
+    without = {k: v for k, v in settings.CROSS_AUTH.items() if k != "MFA"}
+
+    with override_settings(CROSS_AUTH=without):
+        with pytest.raises(CommandError, match="MFA"):
+            call_command("reencrypt_mfa_secrets")
+
+
+# An OAuth client's sign-in ---------------------------------------------------
+
+
+@contextmanager
+def _oauth_server() -> Iterator[None]:
+    """The OAuth server on top of the 2FA settings in force."""
+    clients.reset()
+    server = {"get_client": "tests.django.clients.get_client"}
+    with override_settings(CROSS_AUTH={**settings.CROSS_AUTH, "OAUTH_SERVER": server}):
+        yield
+    clients.reset()
+
+
+def _sent_back(response: Any) -> dict[str, str]:
+    """The query the verify view sends the browser back to the client with."""
+    assert response.status_code == 303, response.status_code
+    location = urlparse(response["Location"])
+    assert response["Location"].split("?")[0] == SPA_REDIRECT
+    return {key: values[0] for key, values in parse_qs(location.query).items()}
+
+
+def test_a_clients_sign_in_gets_its_code_only_after_2fa(
+    client: Client, google: FakeGoogle, received: list[tuple[str, dict[str, Any]]]
+) -> None:
+    user = make_user()
+    connect(user)
+    add_totp(user)
+    pkce = Pkce()
+    with _oauth_server():
+        waiting = google.callback(client, google.authorize(authorize(client, pkce)))
+        assert (waiting.status_code, waiting["Location"]) == (302, "/auth/mfa/verify")
+        assert authorization_codes() == 0
+
+        wrong = csrf_post(client, "/auth/mfa/verify", {"code": "000000"})
+        assert wrong.status_code == 400
+        assert authorization_codes() == 0
+
+        sent = _sent_back(csrf_post(client, "/auth/mfa/verify", {"code": code()}))
+        assert sent["state"] == "client-state"
+        # The browser is not signed in: the client's token is the sign-in.
+        assert whoami(client)["authenticated"] is False
+
+        token = exchange(sent["code"], pkce)
+        assert token.status_code == 200, token.content
+        row = row_of(token.json()["access_token"])
+        assert (row.user_id, row.login_method, row.mfa_method) == (
+            user.pk,
+            "google",
+            "totp",
+        )
+    # mfa_verified is for logins of the browser; this one logs no one in.
+    assert [name for name, _ in received] == ["mfa_verification_failed"]
+
+
+def test_a_clients_sign_in_sets_2fa_up_first(
+    client: Client, google: FakeGoogle
+) -> None:
+    user = make_user()
+    connect(user)
+    elsewhere = Client()
+    elsewhere.force_login(user)  # before the rule
+    pkce = Pkce()
+    with _mfa_settings(requires_mfa="tests.django.test_mfa.everyone"), _oauth_server():
+        waiting = google.callback(
+            client,
+            google.authorize(authorize(client, pkce)),
+            Account(email="person@example.com"),
+        )
+        assert waiting["Location"] == "/auth/mfa/verify"
+
+        early = csrf_post(client, "/auth/mfa/verify")
+        assert early.context["error"] == "mfa_enrollment_required"
+        shown = client.get("/auth/mfa/verify").context["enrollment"]
+        confirmed = csrf_post(
+            client,
+            "/auth/mfa/verify",
+            {"enrollment_id": shown.enrollment_id, "code": code(shown.secret)},
+        )
+        assert len(confirmed.context["recovery_codes"]) == 10
+        assert MFAFactor.objects.get().user_id == user.pk
+        # 2FA is on: the session from before it is signed out, and no code
+        # has gone to the client yet.
+        assert whoami(elsewhere)["authenticated"] is False
+        assert authorization_codes() == 0
+
+        sent = _sent_back(csrf_post(client, "/auth/mfa/verify"))
+        token = exchange(sent["code"], pkce)
+        assert token.status_code == 200, token.content
+        row = row_of(token.json()["access_token"])
+        assert (row.user_id, row.mfa_method, row.revoked_at) == (user.pk, "totp", None)
+        assert whoami(client)["authenticated"] is False

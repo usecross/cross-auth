@@ -10,6 +10,7 @@ urlpatterns = [
     path("sessions/", views.sessions),
     path("api/me", views.me),
     path("api/login", views.api_login),
+    path("api/wrapped-login", views.wrapped_login),
     path("async-login", views.async_login),
     path("verified/", views.two_factor_only),
     path("recent/", views.recently_authenticated),

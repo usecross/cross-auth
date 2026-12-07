@@ -126,6 +126,17 @@ class Context:
                 has_password=mfa_has_password,
                 email_verified=mfa_email_verified,
             )
+            # A provider's callback sends a sign-in that needs its second
+            # factor to the verify page. Only core's rule can rule that out.
+            challenges_providers = (
+                requires_mfa is not None or self.mfa.config["require_for_providers"]
+            )
+            if provider_ids and challenges_providers and self.mfa.verify_url is None:
+                raise ValueError(
+                    "config['mfa']['verify_url'] is required with providers: a "
+                    "provider sign-in that needs two-factor authentication is "
+                    "sent to that page"
+                )
 
         if self.cookie_auth_enabled and session_storage is None:
             raise ValueError(

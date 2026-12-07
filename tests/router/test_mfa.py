@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, cast
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -29,15 +29,18 @@ from sqlmodel import Field, Session, SQLModel, create_engine, select
 from cross_web import Response as CrossWebResponse
 
 from cross_auth import (
+    MFAConfig,
     OAuthClient,
     OAuthServer,
     PasswordHasher,
     TokenIssueRequest,
+    _mfa,
     _totp,
 )
 from cross_auth.exceptions import CrossAuthException, MFARequired
 from cross_auth.fastapi import CrossAuth
 from cross_auth.hooks import BeforeLoginEvent
+from cross_auth.storage import sqlmodel as sqlmodel_storage
 from cross_auth.storage.sqlmodel import (
     SQLModelMFAFactor,
     SQLModelMFAStorage,
@@ -176,10 +179,19 @@ def app_for(auth: CrossAuth) -> TestClient:
             auth.login(user.id, response=response, login_method="password")
         except MFARequired as required:
             return JSONResponse(
-                {"challenge": required.challenge, "methods": required.methods},
+                {
+                    "challenge": required.challenge,
+                    "methods": required.methods,
+                    "enrollment_required": required.enrollment_required,
+                },
                 status_code=401,
             )
         return {"ok": True}
+
+    @app.get("/login/2fa")
+    def pending(request: Request) -> Any:
+        waiting = auth.get_pending_mfa(request)
+        return {"pending": None if waiting is None else asdict(waiting)}
 
     @app.post("/login/2fa")
     def complete(request: Request, response: Response, body: dict[str, str]) -> Any:
@@ -410,6 +422,8 @@ def test_password_grant_needs_the_mfa_grant(
         body = paused.json()
         assert body["error"] == "mfa_required"
         assert "access_token" not in body
+        # It carries a token, as the success does.
+        assert paused.headers["pragma"] == "no-cache"
 
         done = client.post(
             "/token",
@@ -422,6 +436,10 @@ def test_password_grant_needs_the_mfa_grant(
         )
         assert done.status_code == 200, done.text
         assert done.json()["access_token"]
+        assert (done.headers["cache-control"], done.headers["pragma"]) == (
+            "no-store",
+            "no-cache",
+        )
     # The hook a password grant without 2FA runs, without the password.
     [event] = issued
     assert (event.client_id, event.username) == ("app-client", "test@example.com")
@@ -1674,3 +1692,1067 @@ def test_complete_mfa_login_keeps_the_login_hooks_changes(
 
         assert (done.status_code, done.headers.get("x-hook")) == (202, "1")
         assert client.get("/mfa").status_code == 200
+
+
+def test_the_storage_protocol_is_importable_from_the_package() -> None:
+    """The docs tell applications to implement ``cross_auth.MFAStorage``."""
+    import cross_auth
+    from cross_auth import _mfa, _storage
+
+    assert cross_auth.MFAStorage is _storage.MFAStorage
+    assert cross_auth.MFAFactor is _storage.MFAFactor
+    assert cross_auth.MFAConfig is _mfa.MFAConfig
+    assert {"MFAStorage", "MFAFactor", "MFAConfig"} <= set(cross_auth.__all__)
+
+
+def test_the_otpauth_uri_keeps_spaces_out_of_plus_signs(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+) -> None:
+    """Some authenticator apps show ``Acme+Corp`` for ``issuer=Acme+Corp``."""
+    spaced = make_auth(
+        engine,
+        secondary_storage,
+        accounts_storage,
+        session_storage,
+        fake_provider,
+        issuer="Acme Corp",
+    )
+    with app_for(spaced) as client:
+        assert client.post("/login").status_code == 200
+        uri = client.post("/mfa/totp/enroll", json={}).json()["otpauth_uri"]
+
+    assert uri.startswith("otpauth://totp/Acme%20Corp:test@example.com?")
+    assert "issuer=Acme%20Corp&" in uri
+    assert "+" not in uri
+
+
+def test_an_issuer_with_a_colon_is_refused(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+) -> None:
+    """Apps split the label at its first colon: the rest would be the account."""
+    with pytest.raises(ValueError, match="must not contain ':'"):
+        make_auth(
+            engine,
+            secondary_storage,
+            accounts_storage,
+            session_storage,
+            fake_provider,
+            issuer="Acme: Admin",
+        )
+
+
+def _without_verify_url(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+    **options: Any,
+) -> CrossAuth:
+    mfa = cast(
+        MFAConfig,
+        {"issuer": "Acme", "secret_keys": ["test-key"], **options.pop("mfa", {})},
+    )
+    return CrossAuth(
+        providers=[fake_provider],
+        storage=secondary_storage,
+        accounts_storage=accounts_storage,
+        session_storage=session_storage,
+        config={"session": {"cookies": {"auth": True}}, "mfa": mfa},
+        mfa_storage=SQLModelMFAStorage(
+            MFATestFactor,
+            MFATestRecoveryCode,
+            session_factory=lambda: Session(engine),
+        ),
+        **options,
+    )
+
+
+def test_providers_need_a_verify_url_at_setup(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+) -> None:
+    """Not at the first provider sign-in of a user with 2FA, as a 500."""
+    storages = (
+        engine,
+        secondary_storage,
+        accounts_storage,
+        session_storage,
+        fake_provider,
+    )
+    with pytest.raises(ValueError, match="verify_url"):
+        _without_verify_url(*storages)
+    # A rule of the application's own may challenge provider sign-ins.
+    with pytest.raises(ValueError, match="verify_url"):
+        _without_verify_url(
+            *storages,
+            mfa={"require_for_providers": False},
+            requires_mfa=lambda user, login_method: True,
+        )
+
+    # Core's rule with providers left out never sends anyone to the page.
+    _without_verify_url(*storages, mfa={"require_for_providers": False})
+
+
+class _HidesTheUser(MemoryAccountsStorage):
+    """Looks users up by email but not by id, as a filtered lookup may."""
+
+    def find_user_by_id(self, id: Any) -> MemoryUser | None:
+        return None
+
+
+def test_a_user_the_accounts_storage_does_not_return_is_refused(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+    enrolled: tuple[str, list[str]],
+    test_password_hash: str,
+) -> None:
+    """No rule can be asked about them, so they must not get in without a code."""
+    hiding = _HidesTheUser(test_password_hash)
+    hiding.data = accounts_storage.data
+    blind = make_auth(engine, secondary_storage, hiding, session_storage, fake_provider)
+    before = len(session_storage.records)
+
+    with pytest.raises(CrossAuthException) as refused:
+        blind.issue_session_token("test")
+
+    assert not isinstance(refused.value, MFARequired)
+    assert (refused.value.error, refused.value.status_code) == ("access_denied", 403)
+    assert len(session_storage.records) == before
+
+
+def test_the_mfa_routes_send_a_sliding_sessions_cookie_again(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+) -> None:
+    """Reading the session extends it; the browser must learn the new expiry."""
+    sliding = CrossAuth(
+        providers=[fake_provider],
+        storage=secondary_storage,
+        accounts_storage=accounts_storage,
+        session_storage=session_storage,
+        config={
+            "session": {
+                "max_age": 60,
+                "update_age": 10,
+                "cookies": {"auth": True},
+            },
+            "mfa": {
+                "issuer": "Acme",
+                "secret_keys": ["test-key"],
+                "verify_url": "/login/2fa",
+            },
+        },
+        mfa_storage=SQLModelMFAStorage(
+            MFATestFactor,
+            MFATestRecoveryCode,
+            session_factory=lambda: Session(engine),
+        ),
+    )
+    start = datetime(2026, 1, 1, 12, 0, 1, tzinfo=timezone.utc)
+    with time_machine.travel(start, tick=False) as clock, app_for(sliding) as client:
+        assert client.post("/login").status_code == 200
+        record = newest(session_storage)
+
+        # Not yet due for a refresh: nothing to send.
+        assert "set-cookie" not in client.get("/mfa").headers
+
+        clock.shift(timedelta(seconds=20))
+        status = client.get("/mfa")
+
+        assert status.status_code == 200
+        assert record.expires_at == start + timedelta(seconds=80)
+        assert "session_id=" in status.headers["set-cookie"]
+        assert "Max-Age=60" in status.headers["set-cookie"]
+
+
+def test_a_secret_under_an_older_key_moves_to_the_first_when_its_code_passes(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+    enrolled: tuple[str, list[str]],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """So the older key can be dropped without breaking the authenticator."""
+    secret, _ = enrolled
+    storages = (
+        engine,
+        secondary_storage,
+        accounts_storage,
+        session_storage,
+        fake_provider,
+    )
+
+    def sealed() -> str:
+        with Session(engine) as db:
+            [factor] = db.exec(select(MFATestFactor)).all()
+        return factor.data["secret"]
+
+    before = sealed()
+    rotating = make_auth(*storages, secret_keys=["new-key", "test-key"])
+    _, record = rotating.verify_mfa(_paused(rotating), code=code_now(secret, 1))
+    assert record.mfa_method == "totp"
+    moved = sealed()
+    assert moved != before
+
+    # The old key is gone: the authenticator still works, and stays put.
+    rotated = make_auth(*storages, secret_keys=["new-key"])
+    with time_machine.travel(
+        datetime(2026, 1, 1, 12, 1, 1, tzinfo=timezone.utc), tick=False
+    ):
+        rotated.verify_mfa(_paused(rotated), code=code_now(secret))
+    assert sealed() == moved
+    assert caplog.records == []
+
+
+def test_a_secret_no_key_reads_is_reported(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+    enrolled: tuple[str, list[str]],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The user sees a correct code refused; the log says why."""
+    secret, _ = enrolled
+    dropped = make_auth(
+        engine,
+        secondary_storage,
+        accounts_storage,
+        session_storage,
+        fake_provider,
+        secret_keys=["new-key"],
+    )
+
+    with pytest.raises(CrossAuthException) as wrong:
+        dropped.verify_mfa(_paused(dropped), code=code_now(secret, 1))
+
+    assert wrong.value.error == "invalid_code"
+    [warning] = caplog.records
+    assert warning.levelname == "WARNING"
+    assert "none of the configured keys reads it" in warning.getMessage()
+    assert secret not in warning.getMessage()
+
+
+def test_recovery_codes_are_too_long_to_search_for(
+    auth: CrossAuth, enrolled: tuple[str, list[str]]
+) -> None:
+    """Their hashes are unsalted, so the codes carry the entropy: 79 bits."""
+    _, codes = enrolled
+
+    for recovery_code in codes:
+        groups = recovery_code.split("-")
+        assert [len(group) for group in groups] == [4, 4, 4, 4]
+        assert set("".join(groups)) <= set("abcdefghjkmnpqrstuvwxyz23456789")
+
+    # Typed without the dashes, in capitals, it is the same code.
+    typed = codes[0].replace("-", " ").upper()
+    _, record = auth.verify_mfa(_paused(auth), recovery_code=typed)
+    assert record.mfa_method == "recovery_code"
+
+
+# Setting up 2FA to finish a sign-in ------------------------------------------
+
+
+def _everyone(user: Any, login_method: str | None) -> bool:
+    return True
+
+
+@pytest.fixture
+def requiring(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+) -> CrossAuth:
+    """An application whose rule asks every user for a second factor."""
+    return make_auth(
+        engine,
+        secondary_storage,
+        accounts_storage,
+        session_storage,
+        fake_provider,
+        requires_mfa=_everyone,
+    )
+
+
+def _set_up(client: TestClient, challenge: str | None = None) -> tuple[str, list[str]]:
+    """Set up an authenticator for a waiting sign-in; return secret and codes.
+
+    The sign-in is named by ``challenge``, or by the browser's challenge cookie.
+    """
+    named = {} if challenge is None else {"challenge": challenge}
+    started = client.post("/mfa/totp/enroll", json=named)
+    assert started.status_code == 200, started.text
+    secret = started.json()["secret"]
+    confirmed = client.post(
+        "/mfa/totp/confirm",
+        json={
+            **named,
+            "enrollment_id": started.json()["enrollment_id"],
+            "code": code_now(secret),
+        },
+    )
+    assert confirmed.status_code == 201, confirmed.text
+    return secret, confirmed.json()["recovery_codes"]
+
+
+def test_a_sign_in_the_rule_asks_2fa_of_sets_it_up_to_finish(
+    requiring: CrossAuth, session_storage: MemorySessionStorage, engine: Any
+) -> None:
+    """Not a refusal: a user who cannot sign in could never set 2FA up."""
+    with app_for(requiring) as client:
+        paused = client.post("/login")
+        assert paused.status_code == 401
+        assert paused.json()["methods"] == []
+        assert paused.json()["enrollment_required"] is True
+        challenge = paused.json()["challenge"]
+        assert session_storage.records == {}
+
+        # There is no code to give yet, and the sign-in does not finish without.
+        early = client.post("/login/2fa", json={"challenge": challenge})
+        assert (early.status_code, early.json()["error"]) == (
+            403,
+            "mfa_enrollment_required",
+        )
+
+        started = client.post("/mfa/totp/enroll", json={"challenge": challenge})
+        assert started.status_code == 200, started.text
+        secret, enrollment_id = (
+            started.json()["secret"],
+            started.json()["enrollment_id"],
+        )
+        wrong = client.post(
+            "/mfa/totp/confirm",
+            json={
+                "challenge": challenge,
+                "enrollment_id": enrollment_id,
+                "code": "000000",
+            },
+        )
+        assert (wrong.status_code, wrong.json()["error"]) == (400, "invalid_code")
+        confirmed = client.post(
+            "/mfa/totp/confirm",
+            json={
+                "challenge": challenge,
+                "enrollment_id": enrollment_id,
+                "code": code_now(secret),
+            },
+        )
+        assert confirmed.status_code == 201, confirmed.text
+        assert len(confirmed.json()["recovery_codes"]) == 10
+        # The authenticator is stored, and still nobody is signed in.
+        with Session(engine) as db:
+            assert len(db.exec(select(MFATestFactor)).all()) == 1
+        assert session_storage.records == {}
+        assert client.get("/mfa").status_code == 401
+
+        done = client.post("/login/2fa", json={"challenge": challenge})
+        assert done.status_code == 200, done.text
+        assert newest(session_storage).mfa_method == "totp"
+        assert client.get("/mfa").json()["enabled"] is True
+
+        # The sign-in is finished: its challenge is spent.
+        again = client.post("/login/2fa", json={"challenge": challenge})
+        assert again.json()["error"] == "invalid_challenge"
+
+    with app_for(requiring) as later:
+        # From now on a sign-in owes the authenticator's code.
+        asked = later.post("/login").json()
+        assert (asked["methods"], asked["enrollment_required"]) == (
+            ["totp", "recovery_code"],
+            False,
+        )
+
+
+def test_the_enrollment_routes_need_a_session_or_a_sign_in_that_must_enroll(
+    auth: CrossAuth, requiring: CrossAuth, enrolled: tuple[str, list[str]]
+) -> None:
+    with app_for(auth) as client:
+        assert client.post("/mfa/totp/enroll", json={}).status_code == 401
+        unknown = client.post("/mfa/totp/enroll", json={"challenge": "unknown"})
+        assert (unknown.status_code, unknown.json()["error"]) == (
+            400,
+            "invalid_challenge",
+        )
+        # A sign-in that owes a code cannot add an authenticator instead.
+        owes_a_code = client.post("/login").json()
+        assert owes_a_code["enrollment_required"] is False
+        refused = client.post(
+            "/mfa/totp/enroll", json={"challenge": owes_a_code["challenge"]}
+        )
+        assert (refused.status_code, refused.json()["error"]) == (
+            400,
+            "invalid_challenge",
+        )
+
+
+@respx.mock
+def test_a_provider_sign_in_sets_2fa_up_on_the_verify_page(
+    requiring: CrossAuth,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+) -> None:
+    _link_identity(accounts_storage)
+    with app_for(requiring) as client:
+        mock_token_and_userinfo(email="test@example.com")
+        _, state = start_provider_auth(client, "/fake/login")
+        callback = client.get("/fake/callback", params={"code": "c", "state": state})
+        assert callback.headers["location"] == "/login/2fa"
+        assert client.get("/login/2fa").json()["pending"] == {
+            "methods": [],
+            "enrollment_required": True,
+            "enrolled": False,
+        }
+
+        # The page cannot read the HttpOnly cookie: the routes find it.
+        _set_up(client)
+
+        assert client.get("/login/2fa").json()["pending"] == {
+            "methods": [],
+            "enrollment_required": False,
+            "enrolled": True,
+        }
+        assert session_storage.records == {}
+        verified = client.post("/mfa/verify", data={})
+        assert (verified.status_code, verified.headers["location"]) == (303, "/")
+        record = newest(session_storage)
+        assert (record.login_method, record.mfa_method) == ("fake", "totp")
+        assert client.get("/login/2fa").json()["pending"] is None
+
+
+def test_a_bearer_sign_in_sets_2fa_up_with_its_challenge(
+    requiring: CrossAuth, session_storage: MemorySessionStorage
+) -> None:
+    with pytest.raises(MFARequired) as paused:
+        requiring.issue_session_token("test")
+    assert paused.value.enrollment_required is True
+    challenge = paused.value.challenge
+    assert challenge is not None
+
+    with pytest.raises(CrossAuthException) as early:
+        requiring.verify_mfa(challenge)
+    assert early.value.error == "mfa_enrollment_required"
+
+    with app_for(requiring) as client:
+        _set_up(client, challenge)
+    token, record = requiring.verify_mfa(challenge)
+
+    assert token and record.mfa_method == "totp"
+
+
+def test_setting_2fa_up_ends_the_users_other_sign_ins_waiting_to(
+    requiring: CrossAuth, engine: Any
+) -> None:
+    """Someone who knows the password cannot add an authenticator of their own."""
+    with pytest.raises(MFARequired) as theirs:
+        requiring.issue_session_token("test")
+    with pytest.raises(MFARequired) as mine:
+        requiring.issue_session_token("test")
+    assert theirs.value.challenge is not None and mine.value.challenge is not None
+
+    with app_for(requiring) as client:
+        # Theirs has a secret of its own waiting for its first code.
+        started = client.post(
+            "/mfa/totp/enroll", json={"challenge": theirs.value.challenge}
+        )
+        assert started.status_code == 200
+        _set_up(client, mine.value.challenge)
+
+        late = client.post(
+            "/mfa/totp/confirm",
+            json={
+                "challenge": theirs.value.challenge,
+                "enrollment_id": started.json()["enrollment_id"],
+                "code": code_now(started.json()["secret"]),
+            },
+        )
+        assert (late.status_code, late.json()["error"]) == (400, "invalid_challenge")
+        again = client.post(
+            "/mfa/totp/enroll", json={"challenge": theirs.value.challenge}
+        )
+        assert again.json()["error"] == "invalid_challenge"
+
+    with pytest.raises(CrossAuthException) as ended:
+        requiring.verify_mfa(theirs.value.challenge)
+    assert ended.value.error == "invalid_challenge"
+    with Session(engine) as db:
+        assert len(db.exec(select(MFATestFactor)).all()) == 1
+    # Mine finishes.
+    _, record = requiring.verify_mfa(mine.value.challenge)
+    assert record.mfa_method == "totp"
+
+
+def test_setting_2fa_up_at_sign_in_signs_the_user_out_elsewhere_at_once(
+    auth: CrossAuth, requiring: CrossAuth, session_storage: MemorySessionStorage
+) -> None:
+    """When 2FA turns on, as from a session: those sessions had no second
+    factor. Not when the sign-in finishes, which it may never do."""
+    with app_for(auth) as before_the_rule, app_for(requiring) as client:
+        assert before_the_rule.post("/login").status_code == 200
+        assert before_the_rule.get("/mfa").status_code == 200
+
+        challenge = client.post("/login").json()["challenge"]
+        _set_up(client, challenge)
+
+        assert before_the_rule.get("/mfa").status_code == 401
+        # The sign-in goes on, and its own session is not one of them.
+        assert client.post("/login/2fa", json={"challenge": challenge}).is_success
+        assert client.get("/mfa").status_code == 200
+
+
+def test_setting_2fa_up_at_sign_in_keeps_the_codes_when_sign_out_is_refused(
+    auth: CrossAuth, requiring: CrossAuth, session_storage: MemorySessionStorage
+) -> None:
+    @requiring.before("session.revoke")
+    def refuse(event: Any) -> None:
+        raise CrossAuthException("access_denied", "Not now")
+
+    _, before_the_rule = auth.issue_session_token("test")
+    with app_for(requiring) as client:
+        challenge = client.post("/login").json()["challenge"]
+        _, codes = _set_up(client, challenge)
+
+        assert len(codes) == 10
+        assert session_storage.records[before_the_rule.id].revoked_at is None
+        # The sign-in still finishes.
+        assert client.post("/login/2fa", json={"challenge": challenge}).is_success
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_setting_2fa_up_at_sign_in_from_your_own_code_may_keep_the_sessions(
+    auth: CrossAuth,
+    requiring: CrossAuth,
+    session_storage: MemorySessionStorage,
+    keep: bool,
+) -> None:
+    """``revoke_other_sessions``, as when a session turns 2FA on."""
+    _, before_the_rule = auth.issue_session_token("test")
+    with pytest.raises(MFARequired) as paused:
+        requiring.issue_session_token("test")
+    challenge = paused.value.challenge
+    assert challenge is not None
+    app = FastAPI()
+
+    @app.post("/set-up")
+    def set_up(request: Request) -> Any:
+        enrollment = requiring.start_totp_enrollment(request, challenge=challenge)
+        confirmation = requiring.confirm_totp_enrollment(
+            request,
+            challenge=challenge,
+            enrollment_id=enrollment.enrollment_id,
+            code=code_now(enrollment.secret),
+            revoke_other_sessions=not keep,
+        )
+        return {"recovery_codes": confirmation.recovery_codes}
+
+    with TestClient(app, base_url="https://testserver") as client:
+        assert len(client.post("/set-up").json()["recovery_codes"]) == 10
+
+    def kept() -> bool:
+        return session_storage.records[before_the_rule.id].revoked_at is None
+
+    assert kept() is keep
+    _, record = requiring.verify_mfa(challenge)
+    # Finishing changes neither.
+    assert kept() is keep
+    assert session_storage.records[record.id].revoked_at is None
+
+
+def test_the_password_grant_cannot_set_2fa_up(requiring: CrossAuth) -> None:
+    """It has no page: the user signs in from a browser first."""
+    with app_for(requiring) as client, legacy_password_grant():
+        refused = client.post(
+            "/token",
+            data={
+                "grant_type": "password",
+                "client_id": "app-client",
+                "username": "test@example.com",
+                "password": TEST_PASSWORD,
+            },
+        )
+
+    assert refused.status_code == 400
+    assert refused.json()["error"] == "mfa_enrollment_required"
+    assert "mfa_token" not in refused.json()
+
+
+def test_a_bearer_sign_in_that_sets_2fa_up_keeps_only_its_own_session(
+    auth: CrossAuth, requiring: CrossAuth, session_storage: MemorySessionStorage
+) -> None:
+    _, before_the_rule = auth.issue_session_token("test")
+    with pytest.raises(MFARequired) as paused:
+        requiring.issue_session_token("test")
+    assert paused.value.challenge is not None
+    with app_for(requiring) as client:
+        _set_up(client, paused.value.challenge)
+    assert session_storage.records[before_the_rule.id].revoked_at is not None
+
+    _, record = requiring.verify_mfa(paused.value.challenge)
+
+    assert session_storage.records[record.id].revoked_at is None
+
+
+@respx.mock
+def test_a_client_sign_in_that_sets_2fa_up_signs_the_user_out_everywhere(
+    auth: CrossAuth,
+    requiring: CrossAuth,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+) -> None:
+    """Its own session comes later, from the client's code exchange."""
+    _link_identity(accounts_storage)
+    _, before_the_rule = auth.issue_session_token("test")
+    with app_for(requiring) as client:
+        mock_token_and_userinfo(email="test@example.com")
+        _, state = start_provider_auth(
+            client,
+            "/fake/authorize",
+            params={
+                "client_id": "app-client",
+                "redirect_uri": _REDIRECT_URI,
+                "response_type": "code",
+                "code_challenge": _CODE_CHALLENGE,
+                "code_challenge_method": "S256",
+                "state": "client-state",
+            },
+        )
+        callback = client.get("/fake/callback", params={"code": "c", "state": state})
+        assert callback.headers["location"] == "/login/2fa"
+        _set_up(client)
+        assert session_storage.records[before_the_rule.id].revoked_at is not None
+
+        verified = client.post("/mfa/verify", json={})
+        assert verified.status_code == 200, verified.text
+
+        token = client.post(
+            "/token",
+            data={
+                "grant_type": "authorization_code",
+                "client_id": "app-client",
+                "code": parse_qs(urlparse(verified.json()["redirect_to"]).query)[
+                    "code"
+                ][0],
+                "redirect_uri": _REDIRECT_URI,
+                "code_verifier": "test",
+            },
+        )
+        assert token.status_code == 200, token.text
+
+
+def _only_test(user: Any, login_method: str | None) -> bool:
+    return user.id == "test"
+
+
+@pytest.fixture
+def other_user(engine: Any, accounts_storage: MemoryAccountsStorage) -> str:
+    """A second user, whom ``_only_test`` asks nothing of."""
+    accounts_storage.create_user(
+        user_info={"id": "other"}, email="other@example.com", email_verified=True
+    )
+    with Session(engine) as db:
+        db.add(MFATestUser(id="other"))
+        db.commit()
+    return "other"
+
+
+def _factor_owners(engine: Any) -> list[str]:
+    with Session(engine) as db:
+        return [factor.user_id for factor in db.exec(select(MFATestFactor)).all()]
+
+
+@respx.mock
+@pytest.mark.parametrize("signed_in", ["test", "other"])
+def test_a_sign_in_that_sets_2fa_up_comes_before_an_older_session(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+    other_user: str,
+    signed_in: str,
+) -> None:
+    """Its verify page is where the browser is, and cannot name the cookie."""
+    requiring = make_auth(
+        engine,
+        secondary_storage,
+        accounts_storage,
+        session_storage,
+        fake_provider,
+        requires_mfa=_only_test,
+    )
+    _link_identity(accounts_storage)
+    # Signed in long enough ago that a 2FA change would ask who they are.
+    token, _ = requiring.issue_session_token(signed_in, mfa_method="totp")
+    session = {"Authorization": f"Bearer {token}"}
+    with time_machine.travel(
+        datetime(2026, 1, 1, 12, 10, 1, tzinfo=timezone.utc), tick=False
+    ):
+        with app_for(requiring) as client:
+            assert client.get("/mfa", headers=session).status_code == 200
+            mock_token_and_userinfo(email="test@example.com")
+            _, state = start_provider_auth(client, "/fake/login")
+            client.get("/fake/callback", params={"code": "c", "state": state})
+
+            started = client.post("/mfa/totp/enroll", json={}, headers=session)
+            assert started.status_code == 200, started.text
+            confirmed = client.post(
+                "/mfa/totp/confirm",
+                json={
+                    "enrollment_id": started.json()["enrollment_id"],
+                    "code": code_now(started.json()["secret"]),
+                },
+                headers=session,
+            )
+            assert confirmed.status_code == 201, confirmed.text
+            assert client.get("/login/2fa").json()["pending"]["enrolled"] is True
+
+    assert _factor_owners(engine) == ["test"]
+
+
+@respx.mock
+def test_a_session_comes_before_a_sign_in_abandoned_before_it(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+    other_user: str,
+) -> None:
+    """The settings page of who is signed in now sets 2FA up for them."""
+    requiring = make_auth(
+        engine,
+        secondary_storage,
+        accounts_storage,
+        session_storage,
+        fake_provider,
+        requires_mfa=_only_test,
+    )
+    _link_identity(accounts_storage)
+    with app_for(requiring) as client:
+        mock_token_and_userinfo(email="test@example.com")
+        _, state = start_provider_auth(client, "/fake/login")
+        client.get("/fake/callback", params={"code": "c", "state": state})
+        assert client.get("/login/2fa").json()["pending"]["enrollment_required"]
+
+        with time_machine.travel(
+            datetime(2026, 1, 1, 12, 0, 5, tzinfo=timezone.utc), tick=False
+        ):
+            token, _ = requiring.issue_session_token(other_user)
+            session = {"Authorization": f"Bearer {token}"}
+            started = client.post("/mfa/totp/enroll", json={}, headers=session)
+            assert started.status_code == 200, started.text
+            confirmed = client.post(
+                "/mfa/totp/confirm",
+                json={
+                    "enrollment_id": started.json()["enrollment_id"],
+                    "code": code_now(started.json()["secret"]),
+                },
+                headers=session,
+            )
+            assert confirmed.status_code == 201, confirmed.text
+
+    assert _factor_owners(engine) == ["other"]
+
+
+def test_a_user_refused_while_setting_2fa_up_cannot_turn_it_on(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+) -> None:
+    """user_can_authenticate is asked before the setup writes to the account,
+    not only as the sign-in finishes."""
+    rule = Suspendable()
+    auth = make_auth(
+        engine,
+        secondary_storage,
+        accounts_storage,
+        session_storage,
+        fake_provider,
+        requires_mfa=_everyone,
+        user_can_authenticate=rule,
+    )
+    with app_for(auth) as client:
+        challenge = client.post("/login").json()["challenge"]
+        started = client.post("/mfa/totp/enroll", json={"challenge": challenge})
+        assert started.status_code == 200, started.text
+        rule.suspended = True
+
+        confirmed = client.post(
+            "/mfa/totp/confirm",
+            json={
+                "challenge": challenge,
+                "enrollment_id": started.json()["enrollment_id"],
+                "code": code_now(started.json()["secret"]),
+            },
+        )
+        again = client.post("/mfa/totp/enroll", json={"challenge": challenge})
+
+    assert (confirmed.status_code, confirmed.json()["error"]) == (
+        403,
+        "account_suspended",
+    )
+    assert (again.status_code, again.json()["error"]) == (403, "account_suspended")
+    assert _factor_owners(engine) == []
+
+
+def test_a_verify_hook_that_raises_does_not_take_the_code_back(
+    auth: CrossAuth,
+    enrolled: tuple[str, list[str]],
+    session_storage: MemorySessionStorage,
+) -> None:
+    """The code checked out and is spent: as with any after hook, a failure
+    cannot undo that, so the sign-in finishes on its next try."""
+    secret, _ = enrolled
+    failures = iter([RuntimeError("the audit log is down")])
+
+    def audit(event: Any) -> None:
+        error = next(failures, None) if event.success else None
+        if error is not None:
+            raise error
+
+    auth.after("mfa.verify")(audit)
+    with app_for(auth) as client:
+        challenge = client.post("/login").json()["challenge"]
+        answer = {"challenge": challenge, "code": code_now(secret, 1)}
+        before = len(session_storage.records)
+        with pytest.raises(RuntimeError, match="audit log"):
+            client.post("/login/2fa", json=answer)
+        assert len(session_storage.records) == before
+
+        again = client.post("/login/2fa", json=answer)
+
+    assert again.status_code == 200, again.text
+    assert newest(session_storage).mfa_method == "totp"
+
+
+def test_a_verify_hook_that_raises_does_not_give_the_wrong_code_back(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+    enrolled: tuple[str, list[str]],
+) -> None:
+    """A wrong code used one of the sign-in's attempts, whatever the hook did."""
+    secret, _ = enrolled
+    one_try = make_auth(
+        engine,
+        secondary_storage,
+        accounts_storage,
+        session_storage,
+        fake_provider,
+        max_attempts=1,
+    )
+
+    def audit(event: Any) -> None:
+        raise RuntimeError("the audit log is down")
+
+    one_try.after("mfa.verify")(audit)
+    challenge = _paused(one_try)
+    with pytest.raises(RuntimeError, match="audit log"):
+        one_try.verify_mfa(challenge, code="000000")
+
+    with pytest.raises(CrossAuthException) as spent:
+        one_try.verify_mfa(challenge, code=code_now(secret, 1))
+
+    assert spent.value.error == "invalid_challenge"
+
+
+def test_a_code_refused_while_locked_is_reported_by_its_method(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+    enrolled: tuple[str, list[str]],
+) -> None:
+    """An empty authenticator code is still an authenticator code."""
+    strict = make_auth(
+        engine,
+        secondary_storage,
+        accounts_storage,
+        session_storage,
+        fake_provider,
+        lockout_failures=1,
+    )
+    refused: list[tuple[str, str | None]] = []
+    strict.after("mfa.verify")(lambda e: refused.append((e.method, e.reason)))
+    with pytest.raises(CrossAuthException) as wrong:
+        strict.verify_mfa(_paused(strict), code="000000")
+    assert wrong.value.error == "invalid_code"
+
+    with pytest.raises(CrossAuthException) as locked:
+        strict.verify_mfa(_paused(strict), code="")
+
+    assert locked.value.error == "mfa_locked"
+    assert refused == [("totp", "invalid_code"), ("totp", "locked")]
+
+
+# Encrypting every secret again ----------------------------------------------
+
+
+def _sealed(engine: Any) -> dict[str, str]:
+    """Each user's stored secret, as encrypted."""
+    with Session(engine) as db:
+        return {
+            factor.user_id: factor.data["secret"]
+            for factor in db.exec(select(MFATestFactor)).all()
+        }
+
+
+def _add_factor(engine: Any, user_id: str, sealed: str) -> None:
+    store = SQLModelMFAStorage(
+        MFATestFactor, MFATestRecoveryCode, session_factory=lambda: Session(engine)
+    )
+    store.create_factor(
+        user_id=user_id,
+        type="totp",
+        name="Phone",
+        data={"secret": sealed},
+        created_at=datetime.now(tz=timezone.utc),
+    )
+
+
+def test_reencrypting_moves_every_secret_to_the_first_key(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+    enrolled: tuple[str, list[str]],
+    other_user: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """So the older key can be dropped at once, not at each user's next code."""
+    secret, _ = enrolled
+    storages = (
+        engine,
+        secondary_storage,
+        accounts_storage,
+        session_storage,
+        fake_provider,
+    )
+    old = _mfa._Cipher({"secret_keys": ["test-key"]})
+    _add_factor(engine, other_user, old.encrypt("JBSWY3DPEHPK3PXP"))
+    before = _sealed(engine)
+    # More factors than one read brings back.
+    monkeypatch.setattr(sqlmodel_storage, "_REWRITE_BATCH", 1)
+    rotating = make_auth(*storages, secret_keys=["new-key", "test-key"])
+
+    result = rotating.reencrypt_mfa_secrets()
+
+    assert (result.reencrypted, result.unreadable) == (2, 0)
+    moved = _sealed(engine)
+    new = _mfa._Cipher({"secret_keys": ["new-key"]})
+    assert {user: new.decrypt(sealed) for user, sealed in moved.items()} == {
+        "test": secret,
+        "other": "JBSWY3DPEHPK3PXP",
+    }
+    assert all(moved[user] != before[user] for user in before)
+    # Nothing is left to do, and the old key can go.
+    again = rotating.reencrypt_mfa_secrets()
+    assert (again.reencrypted, again.unreadable) == (0, 0)
+    assert _sealed(engine) == moved
+    rotated = make_auth(*storages, secret_keys=["new-key"])
+    _, record = rotated.verify_mfa(_paused(rotated), code=code_now(secret, 1))
+    assert record.mfa_method == "totp"
+    assert caplog.records == []
+
+
+def test_reencrypting_leaves_and_reports_a_secret_no_key_reads(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+    enrolled: tuple[str, list[str]],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret, _ = enrolled
+    before = _sealed(engine)
+    dropped = make_auth(
+        engine,
+        secondary_storage,
+        accounts_storage,
+        session_storage,
+        fake_provider,
+        secret_keys=["new-key"],
+    )
+
+    result = dropped.reencrypt_mfa_secrets()
+
+    assert (result.reencrypted, result.unreadable) == (0, 1)
+    assert _sealed(engine) == before
+    [warning] = caplog.records
+    assert warning.levelname == "WARNING"
+    assert "none of the configured keys reads it" in warning.getMessage()
+    assert secret not in warning.getMessage()
+
+
+def test_reencrypting_with_your_own_functions_encrypts_every_secret_again(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+) -> None:
+    """Which key reads a secret is the application's to know."""
+    _add_factor(engine, "test", "old:JBSWY3DPEHPK3PXP")
+    own = make_auth(
+        engine,
+        secondary_storage,
+        accounts_storage,
+        session_storage,
+        fake_provider,
+        secret_keys=None,
+        encrypt=lambda secret: f"new:{secret}",
+        decrypt=lambda sealed: sealed.split(":", 1)[1],
+    )
+
+    result = own.reencrypt_mfa_secrets()
+
+    assert (result.reencrypted, result.unreadable) == (1, 0)
+    assert _sealed(engine) == {"test": "new:JBSWY3DPEHPK3PXP"}
+
+
+def test_reencrypting_needs_2fa(
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+) -> None:
+    without = CrossAuth(
+        providers=[fake_provider],
+        storage=secondary_storage,
+        accounts_storage=accounts_storage,
+        session_storage=session_storage,
+        config={"session": {"cookies": {"auth": True}}},
+    )
+
+    with pytest.raises(RuntimeError, match="not configured"):
+        without.reencrypt_mfa_secrets()

@@ -11,12 +11,47 @@
     {% elif error == "mfa_locked" %}
       <p role="alert">Too many wrong codes. Wait a few minutes, then sign in again.</p>
     {% elif error == "mfa_enrollment_required" %}
-      <p role="alert">This account must turn on two-factor authentication before it can sign in.</p>
+      <p role="alert">Set up two-factor authentication to finish signing in.</p>
+    {% elif error == "email_not_verified" %}
+      <p role="alert">This account must turn on two-factor authentication, which needs a verified email address.</p>
+    {% elif error == "enrollment_not_found" %}
+      <p role="alert">That took too long. Add the new key below to your authenticator app.</p>
     {% elif error %}
       <p role="alert">This sign-in has expired.</p>
     {% endif %}
     {% if expired %}
       <p><a href="{{ login_url }}">Sign in again</a></p>
+    {% elif recovery_codes %}
+      <p>Two-factor authentication is on. Save these recovery codes: each one signs you in once if you lose your authenticator app, and they are not shown again.</p>
+      <ul>
+        {% for recovery_code in recovery_codes %}
+          <li><code>{{ recovery_code }}</code></li>
+        {% endfor %}
+      </ul>
+      <form method="post" action="{% url 'cross_auth:mfa_verify' %}">
+        {% csrf_token %}
+        <input type="hidden" name="next" value="{{ next }}">
+        <button type="submit">I have saved them: continue</button>
+      </form>
+    {% elif enrolled %}
+      <p>Two-factor authentication is on.</p>
+      <form method="post" action="{% url 'cross_auth:mfa_verify' %}">
+        {% csrf_token %}
+        <input type="hidden" name="next" value="{{ next }}">
+        <button type="submit">Continue</button>
+      </form>
+    {% elif enrollment %}
+      <p>This account must turn on two-factor authentication to sign in. Add this key to an authenticator app, then enter the code the app shows.</p>
+      <p><code>{{ enrollment.secret }}</code></p>
+      <p><a href="{{ enrollment.otpauth_uri }}">Open in an authenticator app on this device</a></p>
+      <form method="post" action="{% url 'cross_auth:mfa_verify' %}">
+        {% csrf_token %}
+        <input type="hidden" name="next" value="{{ next }}">
+        <input type="hidden" name="enrollment_id" value="{{ enrollment.enrollment_id }}">
+        <label for="mfa-code">Code from your authenticator app</label>
+        <input id="mfa-code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" required autofocus>
+        <button type="submit">Turn on</button>
+      </form>
     {% else %}
       {% if "totp" in methods %}
         <form method="post" action="{% url 'cross_auth:mfa_verify' %}">

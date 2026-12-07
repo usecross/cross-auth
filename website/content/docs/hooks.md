@@ -544,6 +544,13 @@ For browser session callbacks, `event.authorization_code`, `event.redirect_uri`,
 and `event.client_state` are `None`. Those fields are populated for OAuth
 authorization-code client flows.
 
+With [two-factor authentication](/docs/two-factor), the after hook runs when the
+provider's part is done, which is before a sign-in that needs a code gets it.
+For a client flow those three fields are then `None` too: the authorization code
+is created only once the code checks out, and the hook does not run again. Use
+`token.authorization_code` to see the code being exchanged, and `mfa.verify` or
+the `login` hooks' `mfa_method` for the second factor.
+
 ### `oauth.link`
 
 Runs when an authenticated user starts linking another OAuth provider account.

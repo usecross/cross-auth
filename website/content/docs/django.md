@@ -1377,11 +1377,27 @@ MIDDLEWARE = [
 ]
 ```
 
-Run `migrate` (migration `0005_mfa` adds `MFAFactor` and `RecoveryCode`). TOTP
-secrets are encrypted with keys derived from `SECRET_KEY`; rotating it through
-`SECRET_KEY_FALLBACKS` keeps them readable. Switching `SESSION_ENGINE` from `db`
-or `cached_db` signs every user out once. `check` reports a missing or misplaced
-middleware (`cross_auth.E006`) and the wrong session engine (`cross_auth.E008`).
+Run `migrate` (migration `0005_mfa` adds `MFAFactor` and `RecoveryCode`).
+Switching `SESSION_ENGINE` from `db` or `cached_db` signs every user out once.
+`check` reports a missing or misplaced middleware (`cross_auth.E006`) and the
+wrong session engine (`cross_auth.E008`).
+
+TOTP secrets are encrypted with keys derived from `SECRET_KEY`; rotating it
+through `SECRET_KEY_FALLBACKS` keeps them readable. After you change
+`SECRET_KEY`, encrypt the stored secrets with it:
+
+```bash
+python manage.py reencrypt_mfa_secrets
+```
+
+It prints how many secrets it moved, and warns about any that no key reads. The
+old key can then leave `SECRET_KEY_FALLBACKS` as soon as your sessions no longer
+need it. Without the command, a secret under a fallback key moves to
+`SECRET_KEY` the next time its authenticator's code is accepted, and an
+authenticator still under a key you remove stops working (see
+[Rotating the encryption keys](/docs/two-factor#rotating-the-encryption-keys)).
+`cross_auth.django.mfa.reencrypt_mfa_secrets()` does the same from your own
+code.
 
 `requires_mfa` receives the native user and the provider ID of a Cross Auth
 sign-in, or `None` for Django's own logins. To require 2FA for staff:
@@ -1395,7 +1411,34 @@ def requires_mfa(user, login_method):
     return user.is_staff or MFAFactor.objects.filter(user=user).exists()
 ```
 
-A user it requires 2FA for who has no factor cannot sign in until they enroll.
+```python
+# settings.py
+CROSS_AUTH = {
+    # ...
+    "MFA": {
+        "issuer": "Acme",
+        "requires_mfa": "core.mfa.requires_mfa",
+        # Staff who sign in with a password have no provider that verified
+        # their email: let them turn 2FA on all the same.
+        "allow_unverified_email": True,
+    },
+}
+```
+
+A user it requires 2FA for who has no factor sets one up as they sign in: the
+verify page shows them a new authenticator key, checks its first code, shows
+their recovery codes and then finishes the login. Once the first code checks out
+they are signed out of their other sessions, which signed in without a second
+factor.
+
+Turning 2FA on needs a connected provider account that verified the user's
+email, here as on a settings page. Without `allow_unverified_email`, a user who
+has none gets `email_not_verified` on the verify page and cannot sign in, which
+is every user who only has a password. Set it when your users cannot sign
+themselves up with someone else's address, as with staff accounts you create.
+Verifying the email of a user who only has a password is planned
+([#40](https://github.com/usecross/cross-auth/issues/40)); the flag is then no
+longer needed for them.
 
 ### How sign-in works
 
@@ -1407,7 +1450,8 @@ A user it requires 2FA for who has no factor cannot sign in until they enroll.
   out of the session before it is saved, and `MFAMiddleware` replaces the view's
   response with a redirect to the verify page, keeping the view's redirect
   target as `next`. Requests that are not page navigations get
-  `401 {"error": "mfa_required", "methods": [...], "verify_url": ...}`.
+  `401 {"error": "mfa_required", "methods": [...], "verify_url": ...}`, with
+  `"enrollment_required": true` for a user who has to set 2FA up first.
 - The verify page restores the login once the code checks out, records the
   method in the session's `mfa_method`, updates `last_login` and sends
   `mfa_verified`.
@@ -1456,6 +1500,19 @@ def two_factor_verify(request):
 The view needs no login: the user is not signed in yet. Under
 `LoginRequiredMiddleware`, mark it with `login_not_required`.
 
+When `pending.enrollment_required` is true, the user has no authenticator and
+your `requires_mfa` asks for one, so the page sets it up instead of asking for a
+code. On this page `start_totp_enrollment(request)` and
+`confirm_totp_enrollment(request, enrollment_id=..., code=...)` (see
+[Settings pages](#settings-pages)) act for the waiting sign-in, as do the JSON
+views `auth/mfa/totp/enroll` and `auth/mfa/totp/confirm`. Show the recovery
+codes that confirming returns, then post to `cross_auth:mfa_verify` without a
+code to finish the login; `pending.enrolled` is true once only that post is
+left. They act for the browser's newest sign-in: the waiting one, unless a user
+has signed in since it started, and `get_pending_mfa` then returns `None` for
+the waiting one. See [Requiring 2FA](/docs/two-factor#requiring-2fa) for what
+else holds.
+
 ### Settings pages
 
 Cross Auth ships the JSON views and Python functions; you build the page. The
@@ -1498,7 +1555,10 @@ sign-in to have passed 2FA.
 
 `mfa_verified`, `mfa_verification_failed`, `mfa_factor_added`,
 `mfa_factor_removed`, `recovery_codes_regenerated` and `recovery_code_used` in
-`cross_auth.django.signals`.
+`cross_auth.django.signals`. A login that sets 2FA up also sends
+`before_session_revoke` when its first code checks out, and `session_revoked` if
+that signed any session out, both with the scope `"others"` and the login's
+user, as `revoke_other_sessions()` does for the signed-in one.
 
 `client.login()` and `client.force_login()` leave a user with a factor
 anonymous. Use `cross_auth.django.test.login_with_mfa(client, user)`.

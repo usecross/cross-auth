@@ -24,17 +24,29 @@ from ._accounts import require_committed_accounts
 from ._config import Config
 from ._fastapi_session import SessionCookieMiddleware as SessionCookieMiddleware
 from ._fastapi_session import queue_rolled_cookie, set_cookie
-from ._mfa import MFAStatus, RequiresMFA, TotpConfirmation, TotpEnrollment
+from ._mfa import (
+    MFAStatus,
+    RequiresMFA,
+    SecretReencryption,
+    TotpConfirmation,
+    TotpEnrollment,
+)
 from ._mfa_flow import (
     MFASession,
+    PendingMFA,
     finish_challenge,
 )
+from ._mfa_flow import (
+    confirm_challenge_enrollment as _confirm_challenge_enrollment,
+)
 from ._mfa_flow import confirm_totp_enrollment as _confirm_totp_enrollment
+from ._mfa_flow import get_pending_mfa as _get_pending_mfa
 from ._mfa_flow import get_status as _get_mfa_status
 from ._mfa_flow import reauthenticate as _reauthenticate
 from ._mfa_flow import regenerate_recovery_codes as _regenerate_recovery_codes
 from ._mfa_flow import remove_mfa_factor as _remove_mfa_factor
 from ._mfa_flow import require_mfa
+from ._mfa_flow import start_challenge_enrollment as _start_challenge_enrollment
 from ._mfa_flow import start_totp_enrollment as _start_totp_enrollment
 from ._login import (
     issue_bearer_session,
@@ -919,6 +931,18 @@ class CrossAuth:
         """``get_mfa_status`` for any user, such as inside ``requires_mfa``."""
         return require_mfa(self._context).status(user_id)
 
+    def reencrypt_mfa_secrets(self) -> SecretReencryption:
+        """Encrypt every stored TOTP secret with the current key.
+
+        Run it once after you put a new key first in ``secret_keys``, from a
+        script or a deploy step: the old key can then be removed without
+        waiting for each user's next code. ``reencrypted`` counts the secrets
+        it moved. ``unreadable`` counts those no configured key reads, which
+        stay as they are and are logged. With your own ``encrypt`` and
+        ``decrypt``, every secret is decrypted and encrypted again.
+        """
+        return require_mfa(self._context).reencrypt_secrets()
+
     def reauthenticate(
         self,
         request: FastAPIRequest,
@@ -942,15 +966,39 @@ class CrossAuth:
             recovery_code=recovery_code,
         )
 
+    def get_pending_mfa(
+        self, request: FastAPIRequest, challenge: str | None = None
+    ) -> PendingMFA | None:
+        """The sign-in waiting for its second factor, for your verify page.
+
+        ``None`` when it has expired. Without ``challenge`` it is the one in
+        the request's challenge cookie, which a provider sign-in sets.
+        ``enrollment_required`` says the user must set up an authenticator to
+        finish; ``enrolled``, that they have, and the sign-in takes no code.
+        """
+        mfa = require_mfa(self._context)
+        token = challenge or request.cookies.get(mfa.challenge_cookie)
+        return _get_pending_mfa(self._context, token)
+
     def start_totp_enrollment(
-        self, request: FastAPIRequest, *, name: str | None = None
+        self,
+        request: FastAPIRequest,
+        *,
+        name: str | None = None,
+        challenge: str | None = None,
     ) -> TotpEnrollment:
         """Start setting up an authenticator app for the signed-in user.
 
         Needs recent authentication (``reauthentication_required``, 403) and
         a verified email (``email_not_verified``). Nothing is stored for the
         user until ``confirm_totp_enrollment`` checks the first code.
+
+        With ``challenge``, it is for the user of a sign-in that raised
+        ``MFARequired`` with ``enrollment_required``: the sign-in stands in
+        for the session, and only a verified email is needed.
         """
+        if challenge is not None:
+            return _start_challenge_enrollment(self._context, challenge, name=name)
         return _start_totp_enrollment(
             self._context, self._mfa_session(request), name=name
         )
@@ -962,6 +1010,7 @@ class CrossAuth:
         enrollment_id: str,
         code: str,
         revoke_other_sessions: bool = True,
+        challenge: str | None = None,
     ) -> TotpConfirmation:
         """Store the authenticator once ``code`` checks out.
 
@@ -969,11 +1018,28 @@ class CrossAuth:
         (shown once; only hashes are kept) and, with
         ``revoke_other_sessions``, revokes the user's other sessions through
         the ``session.revoke`` hooks.
+
+        With ``challenge``, it confirms the authenticator a waiting sign-in
+        set up (see ``start_totp_enrollment``). That sign-in holds no session
+        yet, so with ``revoke_other_sessions`` every session of the user is
+        revoked now. Show the recovery codes, then finish the sign-in with
+        ``complete_mfa_login`` or ``verify_mfa`` without a code.
         """
         from ._mfa_flow import CrossAuthSessions
 
+        http_request = make_http_request(AsyncHTTPRequest.from_fastapi(request))
+        if challenge is not None:
+            return _confirm_challenge_enrollment(
+                http_request,
+                self._context,
+                CrossAuthSessions(),
+                challenge,
+                enrollment_id=enrollment_id,
+                code=code,
+                revoke_other_sessions=revoke_other_sessions,
+            )
         return _confirm_totp_enrollment(
-            make_http_request(AsyncHTTPRequest.from_fastapi(request)),
+            http_request,
             self._context,
             CrossAuthSessions(),
             self._mfa_session(request),
@@ -1006,7 +1072,9 @@ class CrossAuth:
 
         Give exactly one of ``code`` (from the authenticator app) and
         ``recovery_code``. A wrong code raises ``invalid_code``; the sign-in
-        may try again until its attempts run out.
+        may try again until its attempts run out. A sign-in that set up its
+        authenticator (``confirm_totp_enrollment(challenge=...)``) takes
+        neither.
         """
         mfa = require_mfa(self._context)
         pending = mfa.load_challenge(challenge)
@@ -1034,7 +1102,10 @@ class CrossAuth:
         recovery_code: str | None = None,
     ) -> tuple[str, SessionRecord]:
         """Finish a bearer sign-in that ``issue_session_token`` or
-        ``sign_in_with_id_token`` paused; return its token and record."""
+        ``sign_in_with_id_token`` paused; return its token and record.
+
+        A sign-in that set up its authenticator takes no code.
+        """
         mfa = require_mfa(self._context)
         pending = mfa.load_challenge(challenge)
         if pending is None or pending.kind != "bearer":

@@ -381,6 +381,13 @@ class Issuer:
             )
         except MFARequired as required:
             assert context.mfa is not None
+            if required.enrollment_required:
+                # This grant has no page to set up an authenticator on.
+                return self._error_response(
+                    "mfa_enrollment_required",
+                    "Two-factor authentication is required for this account; "
+                    "sign in from a browser to set it up",
+                )
             started = context.mfa.start_challenge(
                 required,
                 kind="token",
@@ -403,6 +410,7 @@ class Issuer:
                 headers={
                     "Content-Type": "application/json",
                     "Cache-Control": "no-store",
+                    "Pragma": "no-cache",
                 },
             )
         except CrossAuthException as e:

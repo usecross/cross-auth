@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
-from functools import partial
+from collections.abc import Callable
+from functools import wraps
 from typing import Any
 
+from cross_web import HTTPRequest
+
+from ._context import Context
 from ._mfa_flow import (
     CrossAuthSessions,
+    MFASessions,
     confirm_handler,
     enroll_handler,
     reauthenticate_handler,
@@ -16,8 +21,31 @@ from ._mfa_flow import (
     verify_handler,
 )
 from ._route import Route
+from .utils._response import Response
 
-_SESSIONS = CrossAuthSessions()
+
+def _with_session(
+    handler: Callable[[HTTPRequest, Context, MFASessions], Response],
+) -> Callable[[HTTPRequest, Context], Response]:
+    """``handler`` for Cross Auth's own sessions.
+
+    Resolving a sliding session extends it, so the response sends its cookie
+    again, as the ``/sessions`` routes do: the browser would otherwise drop
+    it at the Max-Age it first got.
+    """
+
+    @wraps(handler)
+    def endpoint(request: HTTPRequest, context: Context) -> Response:
+        sessions = CrossAuthSessions()
+        response = handler(request, context, sessions)
+        cookie = sessions.rolled_cookie
+        if cookie is not None and not any(
+            existing.name == cookie.name for existing in response.cookies or []
+        ):
+            response.cookies = [*(response.cookies or []), cookie]
+        return response
+
+    return endpoint
 
 
 def _responses(descriptions: dict[str, str]) -> dict[str, Any]:
@@ -40,7 +68,7 @@ def mfa_routes() -> list[Route]:
         Route(
             path="/mfa",
             methods=["GET"],
-            function=partial(status_handler, sessions=_SESSIONS),
+            function=_with_session(status_handler),
             operation_id="get_mfa_status",
             summary="The caller's two-factor authentication status",
             openapi=_responses({"401": "Not logged in"}),
@@ -48,7 +76,7 @@ def mfa_routes() -> list[Route]:
         Route(
             path="/reauthenticate",
             methods=["POST"],
-            function=partial(reauthenticate_handler, sessions=_SESSIONS),
+            function=_with_session(reauthenticate_handler),
             operation_id="reauthenticate",
             summary="Confirm the caller's identity before changing 2FA",
             read_body=True,
@@ -59,7 +87,7 @@ def mfa_routes() -> list[Route]:
         Route(
             path="/mfa/totp/enroll",
             methods=["POST"],
-            function=partial(enroll_handler, sessions=_SESSIONS),
+            function=_with_session(enroll_handler),
             operation_id="start_totp_enrollment",
             summary="Start setting up an authenticator app",
             read_body=True,
@@ -68,7 +96,7 @@ def mfa_routes() -> list[Route]:
         Route(
             path="/mfa/totp/confirm",
             methods=["POST"],
-            function=partial(confirm_handler, sessions=_SESSIONS),
+            function=_with_session(confirm_handler),
             operation_id="confirm_totp_enrollment",
             summary="Confirm an authenticator app with its first code",
             status_code=201,
@@ -80,7 +108,7 @@ def mfa_routes() -> list[Route]:
         Route(
             path="/mfa/recovery-codes",
             methods=["POST"],
-            function=partial(recovery_codes_handler, sessions=_SESSIONS),
+            function=_with_session(recovery_codes_handler),
             operation_id="regenerate_recovery_codes",
             summary="Replace the caller's recovery codes",
             openapi=_responses(_CHANGE_ERRORS),
@@ -88,7 +116,7 @@ def mfa_routes() -> list[Route]:
         Route(
             path="/mfa/factors/{factor_id}/remove",
             methods=["POST"],
-            function=partial(remove_handler, sessions=_SESSIONS),
+            function=_with_session(remove_handler),
             operation_id="remove_mfa_factor",
             summary="Remove one of the caller's second factors",
             path_parameters=[

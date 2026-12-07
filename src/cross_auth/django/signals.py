@@ -153,15 +153,19 @@ Arguments: ``social_account``, the removed ``cross_auth.SocialAccount``; its
 before_session_revoke = Signal()
 """Sent by ``revoke_session`` and ``revoke_other_sessions`` in
 ``cross_auth.django.sessions`` before they sign out any session, and by the
-OAuth server's logout view before it revokes bearer tokens.
+OAuth server's logout view before it revokes bearer tokens. A login that
+sets two-factor authentication up sends it too, once its first code checks
+out and before it signs its user out of their sessions.
 
 Arguments: ``user_id``, ``scope`` and ``session_id``. ``scope`` is ``"one"``
 for ``revoke_session`` and for a logout of the request's own token,
-``"others"`` for ``revoke_other_sessions``, and ``"all"`` for a logout of
-every session of the user. ``session_id`` is the session's ``id`` for
-``"one"`` and ``None`` otherwise. It is sent only for an active session of
-the user. No ``provider``. Refusing signs nothing out; the logout view then
-answers ``access_denied`` as JSON in place of Django's 403 response.
+``"others"`` for ``revoke_other_sessions`` and for a login that sets 2FA up,
+and ``"all"`` for a logout of every session of the user. ``session_id`` is
+the session's ``id`` for ``"one"`` and ``None`` otherwise. It is sent only
+for an active session of the user, except by a login that sets 2FA up, which
+sends it whether or not its user has one. No ``provider``. Refusing signs
+nothing out; the logout view then answers ``access_denied`` as JSON in place
+of Django's 403 response, and a login that sets 2FA up goes on.
 """
 
 session_revoked = Signal()
@@ -169,8 +173,9 @@ session_revoked = Signal()
 
 Arguments: ``user``, ``scope``, ``session_id`` and ``revoked_count``, how many
 sessions were signed out. ``user`` is ``request.user``, as Django's
-``user_logged_out`` sends it; from the logout view, where ``request.user`` is
-not signed in, it is the token's user. No ``provider``.
+``user_logged_out`` sends it; from the logout view and from a login that sets
+2FA up, where ``request.user`` is not signed in, it is the token's or the
+login's user. No ``provider``.
 """
 
 mfa_verified = Signal()

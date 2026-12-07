@@ -1,4 +1,5 @@
 from dataclasses import asdict
+from typing import Any, cast
 
 from django.contrib.auth import aauthenticate, alogin, authenticate, login
 from django.http import HttpResponseRedirect
@@ -12,10 +13,13 @@ from cross_auth.django.sessions import (
     revoke_session,
 )
 from cross_auth.django.mfa import (
+    confirm_totp_enrollment,
     get_pending_mfa,
     mfa_required,
     reauthentication_required,
+    start_totp_enrollment,
 )
+from cross_auth.exceptions import CrossAuthException
 from cross_auth.django.tokens import authenticate_bearer
 
 
@@ -84,6 +88,37 @@ def api_login(request: HttpRequest) -> HttpResponse:
     return JsonResponse({"user_id": str(user.pk)})
 
 
+class _WrappedRequest:
+    """A wrapper around the request, shaped like Django REST framework's."""
+
+    def __init__(self, request: HttpRequest) -> None:
+        self._request = request
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._request, name)
+
+    @property
+    def user(self) -> Any:
+        return self._request.user
+
+    @user.setter
+    def user(self, value: Any) -> None:
+        self._request.user = value
+
+
+def wrapped_login(request: HttpRequest) -> HttpResponse:
+    """A JSON password login whose ``login()`` gets a wrapper, not the request."""
+    user = authenticate(
+        request,
+        username=request.POST.get("username"),
+        password=request.POST.get("password"),
+    )
+    if user is None:
+        return JsonResponse({"error": "invalid_credentials"}, status=400)
+    login(cast(HttpRequest, _WrappedRequest(request)), user)
+    return JsonResponse({"user_id": str(user.pk)})
+
+
 @mfa_required
 def two_factor_only(request: HttpRequest) -> HttpResponse:
     return HttpResponse("verified")
@@ -96,8 +131,30 @@ def recently_authenticated(request: HttpRequest) -> HttpResponse:
 
 
 def own_verify_page(request: HttpRequest) -> HttpResponse:
-    """An application's verify page (CROSS_AUTH["MFA"]["verify_url"])."""
+    """An application's verify page (CROSS_AUTH["MFA"]["verify_url"]).
+
+    A POST sets 2FA up for the sign-in that waits to: nobody is signed in.
+    """
     get_token(request)
+    if request.method == "POST":
+        try:
+            if "enrollment_id" not in request.POST:
+                return JsonResponse(start_totp_enrollment(request).to_json())
+            confirmation = confirm_totp_enrollment(
+                request,
+                enrollment_id=request.POST["enrollment_id"],
+                code=request.POST["code"],
+                revoke_other_sessions="keep_sessions" not in request.POST,
+            )
+        except CrossAuthException as error:
+            return JsonResponse({"error": error.error}, status=error.status_code)
+        waiting = get_pending_mfa(request)
+        return JsonResponse(
+            {
+                "recovery_codes": confirmation.recovery_codes,
+                "enrolled": waiting is not None and waiting.enrolled,
+            }
+        )
     pending = get_pending_mfa(request)
     return JsonResponse(
         {

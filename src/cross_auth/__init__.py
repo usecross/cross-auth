@@ -1,6 +1,7 @@
 from cross_auth._clients import ClientResolver, OAuthClient
 from cross_auth._context import Context
 from cross_auth._email import normalize_email
+from cross_auth._mfa import MFAConfig
 from cross_auth._oauth_server import OAuthServer
 from cross_auth._password import (
     BcryptPasswordHasher,
@@ -17,6 +18,8 @@ from cross_auth._storage import (
     AccountsStorage,
     CommitCallback,
     DisconnectResult,
+    MFAFactor,
+    MFAStorage,
     PasswordHashStorage,
     SecondaryStorage,
     SessionListOrder,
@@ -115,6 +118,9 @@ __all__ = [
     "BeforeTokenAuthorizationCodeEvent",
     "BeforeTokenPasswordEvent",
     "BeforeUserCreateEvent",
+    "MFAConfig",
+    "MFAFactor",
+    "MFAStorage",
     "OAuth2Exception",
     "OAuth2Provider",
     "OAuth2TimeoutException",
