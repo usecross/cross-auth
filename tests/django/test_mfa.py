@@ -11,7 +11,6 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from io import StringIO
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -21,7 +20,6 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.base_user import AbstractBaseUser
 from django.core.exceptions import PermissionDenied
-from django.core.management import CommandError, call_command
 from django.db import OperationalError, connection, connections, models, transaction
 from django.db.models import QuerySet
 from django.dispatch import Signal
@@ -32,8 +30,7 @@ from cross_auth import _totp
 from cross_auth._mfa import _Cipher, hash_recovery_code
 from cross_auth.django import signals
 from cross_auth.django.checks import check_mfa_setup, check_settings
-from cross_auth.django import storage as django_storage
-from cross_auth.django.mfa import _revoke_challenges, reencrypt_mfa_secrets
+from cross_auth.django.mfa import _revoke_challenges
 from cross_auth.django.models import MFAFactor, RecoveryCode, Session
 from cross_auth.django.storage import DjangoMFAStorage
 from cross_auth.django.test import login_with_mfa
@@ -1504,59 +1501,6 @@ def test_a_receiver_that_raises_does_not_take_the_code_back(client: Client) -> N
     assert finished.status_code == 303
     assert whoami(client)["authenticated"] is True
     assert RecoveryCode.objects.filter(used_at__isnull=True).count() == 0
-
-
-def test_the_command_moves_every_secret_to_the_secret_key(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """So the fallback can be removed at once, not at each user's next code."""
-    add_totp(make_user())
-    add_totp(make_user(email="second@example.com"))
-    before = list(MFAFactor.objects.order_by("pk").values_list("data", flat=True))
-    old_key = settings.SECRET_KEY
-    # More factors than one read brings back.
-    monkeypatch.setattr(django_storage, "_REWRITE_BATCH", 1)
-    out, err = StringIO(), StringIO()
-
-    with override_settings(
-        SECRET_KEY="a new secret key", SECRET_KEY_FALLBACKS=[old_key]
-    ):
-        call_command("reencrypt_mfa_secrets", stdout=out, stderr=err)
-        again = reencrypt_mfa_secrets()
-
-    assert (out.getvalue(), err.getvalue()) == ("Re-encrypted 2 secret(s).\n", "")
-    assert (again.reencrypted, again.unreadable) == (0, 0)
-    after = list(MFAFactor.objects.order_by("pk").values_list("data", flat=True))
-    with override_settings(SECRET_KEY="a new secret key", SECRET_KEY_FALLBACKS=[]):
-        current = _Cipher({"secret_keys": mfa_secret_keys()})
-        assert [current.decrypt(data["secret"]) for data in after] == [SECRET, SECRET]
-        assert [current.decrypt(data["secret"]) for data in before] == [None, None]
-    assert not [r for r in caplog.records if r.name == "cross_auth._mfa"]
-
-
-def test_the_command_reports_secrets_no_key_reads(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    add_totp(make_user())
-    [before] = MFAFactor.objects.values_list("data", flat=True)
-    out, err = StringIO(), StringIO()
-
-    with override_settings(SECRET_KEY="a new secret key", SECRET_KEY_FALLBACKS=[]):
-        call_command("reencrypt_mfa_secrets", stdout=out, stderr=err)
-
-    assert out.getvalue() == "Re-encrypted 0 secret(s).\n"
-    assert "1 secret(s) could not be read" in err.getvalue()
-    assert list(MFAFactor.objects.values_list("data", flat=True)) == [before]
-    [warning] = [r for r in caplog.records if r.name == "cross_auth._mfa"]
-    assert SECRET not in warning.getMessage()
-
-
-def test_the_command_needs_2fa() -> None:
-    without = {k: v for k, v in settings.CROSS_AUTH.items() if k != "MFA"}
-
-    with override_settings(CROSS_AUTH=without):
-        with pytest.raises(CommandError, match="MFA"):
-            call_command("reencrypt_mfa_secrets")
 
 
 # An OAuth client's sign-in ---------------------------------------------------

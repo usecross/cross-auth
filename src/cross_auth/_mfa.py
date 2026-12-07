@@ -243,17 +243,6 @@ class _Cipher:
             return None
         return self.encrypt(opened[0])
 
-    def current(self, text: str) -> bool:
-        """Whether the first key reads ``text``.
-
-        Not known, so False, with the application's own ``encrypt`` and
-        ``decrypt``.
-        """
-        if self._decrypt is not None:
-            return False
-        opened = self._open(text)
-        return opened is not None and opened[1] == 0
-
     def _open(self, text: str) -> tuple[str, int] | None:
         """The plaintext and the position of the key that reads ``text``."""
         if not text.startswith(self._PREFIX):
@@ -350,54 +339,6 @@ class _Checked:
     # Why it was refused: "locked" or "invalid_code". None when it passed.
     reason: str | None
     recovery_codes_remaining: int | None = None
-
-
-@dataclass(frozen=True)
-class SecretReencryption:
-    """What encrypting the stored TOTP secrets again did."""
-
-    # Secrets that are encrypted with the current key now and were not.
-    reencrypted: int
-    # Secrets that none of the configured keys reads. They stay as they are,
-    # and their authenticators' codes are refused.
-    unreadable: int
-
-
-def reencrypt_secrets(storage: MFAStorage, config: MFAConfig) -> SecretReencryption:
-    """Encrypt every stored TOTP secret with the current key.
-
-    After a key change, so that the old key can be dropped without waiting
-    for each user's next code. With ``secret_keys``, the secrets that only an
-    older key reads move to the first. With the application's own ``encrypt``
-    and ``decrypt``, every secret is decrypted and encrypted again.
-    """
-    return _reencrypt(storage, _Cipher(config))
-
-
-def _reencrypt(storage: MFAStorage, cipher: _Cipher) -> SecretReencryption:
-    unreadable = 0
-
-    def rewrite(factor: MFAFactor) -> Mapping[str, Any] | None:
-        nonlocal unreadable
-        if factor.type != "totp":
-            return None
-        sealed = str(factor.data.get("secret", ""))
-        secret = cipher.decrypt(sealed)
-        if secret is None:
-            unreadable += 1
-            logger.warning(
-                "Cannot decrypt the secret of two-factor factor %s of user "
-                "%s: none of the configured keys reads it",
-                factor.id,
-                factor.user_id,
-            )
-            return None
-        if cipher.current(sealed):
-            return None
-        return {**factor.data, "secret": cipher.encrypt(secret)}
-
-    reencrypted = storage.rewrite_factor_data(rewrite)
-    return SecretReencryption(reencrypted=reencrypted, unreadable=unreadable)
 
 
 @dataclass(frozen=True)
@@ -541,10 +482,6 @@ class MFA:
             lambda user: user.hashed_password is not None
         )
         self.email_verified = email_verified or (lambda user: user.email_verified)
-
-    def reencrypt_secrets(self) -> SecretReencryption:
-        """``reencrypt_secrets`` with this context's storage and keys."""
-        return _reencrypt(self.storage, self.cipher)
 
     @property
     def verify_url(self) -> str | None:

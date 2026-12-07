@@ -24,13 +24,7 @@ from ._accounts import require_committed_accounts
 from ._config import Config
 from ._fastapi_session import SessionCookieMiddleware as SessionCookieMiddleware
 from ._fastapi_session import queue_rolled_cookie, set_cookie
-from ._mfa import (
-    MFAStatus,
-    RequiresMFA,
-    SecretReencryption,
-    TotpConfirmation,
-    TotpEnrollment,
-)
+from ._mfa import MFAStatus, RequiresMFA, TotpConfirmation, TotpEnrollment
 from ._mfa_flow import (
     MFASession,
     PendingMFA,
@@ -930,18 +924,6 @@ class CrossAuth:
     def get_mfa_status_for(self, user_id: Any) -> MFAStatus:
         """``get_mfa_status`` for any user, such as inside ``requires_mfa``."""
         return require_mfa(self._context).status(user_id)
-
-    def reencrypt_mfa_secrets(self) -> SecretReencryption:
-        """Encrypt every stored TOTP secret with the current key.
-
-        Run it once after you put a new key first in ``secret_keys``, from a
-        script or a deploy step: the old key can then be removed without
-        waiting for each user's next code. ``reencrypted`` counts the secrets
-        it moved. ``unreadable`` counts those no configured key reads, which
-        stay as they are and are logged. With your own ``encrypt`` and
-        ``decrypt``, every secret is decrypted and encrypted again.
-        """
-        return require_mfa(self._context).reencrypt_secrets()
 
     def reauthenticate(
         self,

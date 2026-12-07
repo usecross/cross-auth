@@ -40,9 +40,7 @@ regenerate recovery codes or remove a factor.
   refused with `access_denied`.
 - TOTP secrets are encrypted with the first of `secret_keys`. One an older key
   encrypted moves to the first when its code is next accepted; one no key reads
-  logs a warning. `reencrypt_mfa_secrets()` moves them all at once, so an old
-  key can be dropped after a rotation; on Django,
-  `python manage.py reencrypt_mfa_secrets`. Recovery codes have 16 characters.
+  logs a warning. Recovery codes have 16 characters.
 - Once the code checks out, every sign-in asks `user_can_authenticate` again, so
   a user refused while their sign-in waited is refused then, with the refusal
   the rule returns or raises.
@@ -81,11 +79,9 @@ regenerate recovery codes or remove a factor.
   without a factor. Each runs under a per-user lock, as do `record_failure`,
   `lock`, `reset_failures`, `claim_totp_step` and `use_recovery_code`; take it
   before any factor or recovery-code row. `claim_totp_step` takes `data`, the
-  factor's new data to store in the same write, and the new
-  `rewrite_factor_data` replaces the data of every factor a function returns new
-  data for. The new `on_commit` delivers the 2FA after hooks once the change is
-  committed. `MFAStorage`, `MFAFactor` and `MFAConfig` are importable from
-  `cross_auth`.
+  factor's new data to store in the same write. The new `on_commit` delivers the
+  2FA after hooks once the change is committed. `MFAStorage`, `MFAFactor` and
+  `MFAConfig` are importable from `cross_auth`.
 - With the password grant on, the `/token` schema documents the MFA grant and
   its 403 and 429 answers. The MFA grant is refused once `password_grant` is
   off.

@@ -58,7 +58,6 @@ from django.contrib.auth.decorators import login_not_required
 from django.contrib.auth.models import AnonymousUser, update_last_login
 from django.contrib.sessions.backends.base import SessionBase
 from django.contrib.auth.views import redirect_to_login
-from django.core.exceptions import ImproperlyConfigured
 from django.db import transaction
 from django.http import (
     Http404,
@@ -82,10 +81,8 @@ from cross_auth._mfa import (
     Challenge,
     ChallengeKind,
     MFAStatus,
-    SecretReencryption,
     TotpConfirmation,
     TotpEnrollment,
-    reencrypt_secrets,
 )
 from cross_auth._mfa_flow import MFASession, PendingMFA
 from cross_auth.exceptions import CrossAuthException, MFARequired
@@ -98,7 +95,7 @@ from .models import Session
 from ._session_management import revoke_sessions_but_this
 from .sessions import MFA_METHOD_SESSION_KEY, SessionStore
 from .sessions import revoke_other_sessions as _revoke_other_sessions
-from .storage import DjangoMFAStorage, DjangoUser
+from .storage import DjangoUser
 from .views import (
     DjangoLogin,
     _auth_view,
@@ -108,21 +105,18 @@ from .views import (
     _to_django,
     _to_json,
     mfa_checked,
-    mfa_config,
     mfa_verify_url,
 )
 
 __all__ = [
     "MFAMiddleware",
     "PendingMFA",
-    "SecretReencryption",
     "confirm_totp_enrollment",
     "get_mfa_status",
     "get_pending_mfa",
     "mfa_required",
     "reauthenticate",
     "reauthentication_required",
-    "reencrypt_mfa_secrets",
     "regenerate_recovery_codes",
     "remove_mfa_factor",
     "start_totp_enrollment",
@@ -700,23 +694,6 @@ remove = _json_view(flow.remove_handler, "POST")
 reauthenticate_view = login_not_required(
     _json_view(flow.reauthenticate_handler, "POST")
 )
-
-
-def reencrypt_mfa_secrets() -> SecretReencryption:
-    """Encrypt every stored TOTP secret with the current key.
-
-    ``python manage.py reencrypt_mfa_secrets`` runs it. After ``SECRET_KEY``
-    changes, the secrets under a key in ``SECRET_KEY_FALLBACKS`` move to it,
-    so that key can leave the fallbacks without waiting for each user's next
-    code. ``reencrypted`` counts the secrets it moved; ``unreadable`` counts
-    those no key reads, which stay as they are and are logged. With your own
-    ``encrypt`` and ``decrypt``, every secret is decrypted and encrypted
-    again.
-    """
-    conf = get_settings()
-    if conf.mfa is None:
-        raise ImproperlyConfigured("CROSS_AUTH['MFA'] is not set")
-    return reencrypt_secrets(DjangoMFAStorage(), mfa_config(conf))
 
 
 def get_pending_mfa(request: HttpRequest) -> PendingMFA | None:

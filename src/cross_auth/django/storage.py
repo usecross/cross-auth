@@ -919,10 +919,6 @@ class DjangoSessionStorage:
         return deleted
 
 
-# How many factors rewrite_factor_data reads at a time.
-_REWRITE_BATCH = 500
-
-
 class DjangoMFAStorage:
     """Implements ``cross_auth.MFAStorage`` on ``MFAFactor`` and ``RecoveryCode``.
 
@@ -1064,30 +1060,6 @@ class DjangoMFAStorage:
     # changing it under the user lock means a factor created at the same time
     # gets the state from before or after, on every row alike. Without a user
     # row there are no factors, and nothing to do.
-
-    def rewrite_factor_data(
-        self, rewrite: Callable[[MFAFactor], Mapping[str, Any] | None]
-    ) -> int:
-        factors = MFAFactor.objects.using(self.alias)
-        replaced = 0
-        last_pk: Any = None
-        while True:
-            # A batch at a time, by ID: no cursor stays open across the writes.
-            batch = factors.order_by("pk")
-            if last_pk is not None:
-                batch = batch.filter(pk__gt=last_pk)
-            page = list(batch[:_REWRITE_BATCH])
-            if not page:
-                return replaced
-            last_pk = page[-1].pk
-            for factor in page:
-                data = rewrite(factor)
-                if data is None:
-                    continue
-                with transaction.atomic(using=self.alias):
-                    # The user row before the factor's, as every write here.
-                    if self._lock_user(factor.user_id):
-                        replaced += factors.filter(pk=factor.pk).update(data=dict(data))
 
     def record_failure(self, user_id: Any) -> int:
         factors = self._factors(user_id)

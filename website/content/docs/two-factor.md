@@ -95,26 +95,14 @@ which never challenges a provider sign-in.
 
 ### Rotating the encryption keys
 
-Put the new key first in `secret_keys` and keep the old one after it. Once every
-process runs with the new key, encrypt the stored secrets again, from a script
-or a deploy step:
-
-```python
-result = auth.reencrypt_mfa_secrets()
-print(result.reencrypted, result.unreadable)
-```
-
-`reencrypted` counts the secrets it moved to the first key, and `unreadable`
-those that none of your keys reads, which it leaves as they are. The old key can
-then be dropped. Without this step, a secret the old key encrypted still moves
-to the new one the next time its authenticator's code is accepted, so each user
-moves over as they sign in.
-
-A secret that no key decrypts stops working. Its user's correct codes then
-answer `invalid_code` (their recovery codes still work), and each attempt logs a
-warning on the `cross_auth._mfa` logger with the factor's and the user's ID.
-Your own `encrypt` and `decrypt` rotate keys themselves; with them,
-`reencrypt_mfa_secrets()` decrypts every secret and encrypts it again.
+Put the new key first in `secret_keys` and keep the old one after it. A secret
+the old key encrypted is encrypted again with the new one the next time its
+authenticator's code is accepted, so each user moves over as they sign in. Drop
+the old key only once they have: a secret that no key decrypts stops working.
+Its user's correct codes then answer `invalid_code` (their recovery codes still
+work), and each attempt logs a warning on the `cross_auth._mfa` logger with the
+factor's and the user's ID. Your own `encrypt` and `decrypt` rotate keys
+themselves.
 
 ### Which sign-ins are challenged
 

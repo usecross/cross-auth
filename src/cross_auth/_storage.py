@@ -635,18 +635,6 @@ class MFAStorage(Protocol):
         """
         ...
 
-    def rewrite_factor_data(
-        self, rewrite: Callable[[MFAFactor], Mapping[str, Any] | None]
-    ) -> int:
-        """Store new ``data`` for the factors that ``rewrite`` returns it for.
-
-        Call ``rewrite`` with every stored factor, of every user, and replace
-        the ``data`` of each one it does not return ``None`` for. Return how
-        many were replaced. For encrypting every secret again after a key
-        change: read the factors a batch at a time rather than all at once.
-        """
-        ...
-
     def record_failure(self, user_id: Any) -> int:
         """Atomically add one to the user's failed attempts and return the count.
 

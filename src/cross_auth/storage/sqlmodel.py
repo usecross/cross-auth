@@ -1467,10 +1467,6 @@ class SQLModelAccountsStorage(
         return statement
 
 
-# How many factors rewrite_factor_data reads at a time.
-_REWRITE_BATCH = 500
-
-
 def _prepare_factor(record: MFAFactorModelT) -> MFAFactorModelT:
     times = {
         "created_at": record.created_at,
@@ -1690,36 +1686,6 @@ class SQLModelMFAStorage(
             )
             session.commit()
         return result.rowcount > 0
-
-    def rewrite_factor_data(
-        self, rewrite: Callable[[MFAFactorModelT], Mapping[str, Any] | None]
-    ) -> int:
-        model = self.FactorModel
-        replaced = 0
-        last_id: Any = None
-        while True:
-            # A batch at a time, by ID: no cursor stays open across the writes.
-            query = select(model).order_by(col(model.id)).limit(_REWRITE_BATCH)
-            if last_id is not None:
-                query = query.where(col(model.id) > last_id)
-            with self._open_session() as session:
-                rows = [_prepare_factor(row) for row in session.exec(query).all()]
-            if not rows:
-                return replaced
-            last_id = rows[-1].id
-            for row in rows:
-                data = rewrite(row)
-                if data is None:
-                    continue
-                with self._open_session() as session:
-                    self._lock_user(session, row.user_id)
-                    result = session.exec(
-                        update(model)
-                        .where(col(model.id) == row.id)
-                        .values(data=dict(data))
-                    )
-                    session.commit()
-                replaced += result.rowcount
 
     def record_failure(self, user_id: object) -> int:
         model = self.FactorModel

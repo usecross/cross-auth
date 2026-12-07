@@ -61,7 +61,7 @@ from cross_auth._config import Config
 from cross_auth._context import Context
 from cross_auth._issuer import Issuer
 from cross_auth._login import require_immediate_commit, run_login
-from cross_auth._mfa import MFA, MFAConfig
+from cross_auth._mfa import MFA
 from cross_auth._oauth_server import OAuthServer
 from cross_auth._storage import CommitCallback, SocialAccount, User
 from cross_auth.exceptions import CrossAuthException
@@ -584,21 +584,12 @@ def mfa_secret_keys() -> list[str]:
     """The keys that encrypt TOTP secrets: derived from ``SECRET_KEY`` and
     ``SECRET_KEY_FALLBACKS``, so rotating those rotates them.
 
-    ``manage.py reencrypt_mfa_secrets`` moves the secrets under a fallback
-    key to ``SECRET_KEY``; without it, each moves when its authenticator is
-    next used. One still under a key that is removed stops working.
+    A secret under a fallback key moves to ``SECRET_KEY`` when its
+    authenticator is next used. One still under a key that is removed stops
+    working, so a fallback has to stay longer than Django's sessions need it.
     """
     keys = [settings.SECRET_KEY, *settings.SECRET_KEY_FALLBACKS]
     return [f"cross_auth.django.mfa:{key}" for key in keys]
-
-
-def mfa_config(conf: CrossAuthSettings) -> MFAConfig:
-    """Core's ``config["mfa"]`` for ``CROSS_AUTH["MFA"]``, which must be set."""
-    assert conf.mfa is not None
-    config: MFAConfig = {**conf.mfa.config, "verify_url": mfa_verify_url(conf)}
-    if not conf.mfa.custom_encryption:
-        config["secret_keys"] = mfa_secret_keys()
-    return config
 
 
 def _has_password(user: User) -> bool:
@@ -703,7 +694,13 @@ def _context(
     if conf.mfa is not None:
         mfa_storage = DjangoMFAStorage()
         aliases.add(mfa_storage.alias)
-        config["mfa"] = mfa_config(conf)
+        config["mfa"] = {
+            **conf.mfa.config,
+            "verify_url": mfa_verify_url(conf),
+            **(
+                {} if conf.mfa.custom_encryption else {"secret_keys": mfa_secret_keys()}
+            ),
+        }
         _mfa_signal_hooks(bridge.hooks, request)
         mfa_options = {
             "requires_mfa": _requires_mfa(conf),
