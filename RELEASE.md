@@ -63,7 +63,8 @@ that renames a `"device"` login raises `ValueError`.
   `get_pending_mfa`) and the JSON views, new signals, checks `E006` and `E008`,
   and `cross_auth.django.test.login_with_mfa`. With MFA on,
   `cross_auth.django.sessions` is required and Django's `update_last_login`
-  waits for the second factor. `W001` now only warns about other MFA apps.
+  waits for the second factor. A login that waits for its code ends the session
+  its user was already signed in to. `W001` now only warns about other MFA apps.
 - `BrowserLogin.login`, `SessionStorage.create`, `BeforeLoginEvent` and
   `AfterLoginEvent` gain `mfa_method`. Custom session storages need the new
   argument only when 2FA is on.

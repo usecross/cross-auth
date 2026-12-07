@@ -431,6 +431,85 @@ def test_a_login_restored_over_another_users_session_starts_it_empty(
     assert "remembered" not in client.session
 
 
+def _signed_in_then_held(client: Client) -> AbstractBaseUser:
+    """A user signs in, keeps something in their session and logs in again."""
+    user = make_user()
+    add_totp(user, codes=["abcde-fghjk"])
+    password_login(client)
+    csrf_post(client, "/auth/mfa/verify", {"code": code()})
+    csrf_post(client, "/remember/", {"value": "the first user's"})
+    assert client.session["remembered"] == "the first user's"
+
+    password_login(client)
+
+    assert whoami(client)["authenticated"] is False
+    return user
+
+
+def test_a_held_login_ends_the_session_its_user_was_signed_in_to(
+    client: Client,
+) -> None:
+    """Left without its code, the login does not keep the user's session data
+    in an anonymous session for the next user of the browser: Django's
+    login() only empties a session that has a user."""
+    user = _signed_in_then_held(client)
+
+    assert "remembered" not in client.session
+    ended = Session.objects.get(user=user)
+    assert ended.revoked_at is not None
+    other = make_user("other@example.com")
+    assert password_login(client, email="other@example.com")["Location"] == (
+        "/private/"
+    )
+    assert whoami(client)["user_id"] == str(other.pk)
+    assert "remembered" not in client.session
+
+
+def test_a_login_held_over_its_users_own_session_starts_it_empty(
+    client: Client,
+) -> None:
+    user = _signed_in_then_held(client)
+
+    verified = csrf_post(client, "/auth/mfa/verify", {"recovery_code": "abcde-fghjk"})
+
+    assert verified.status_code == 303
+    assert whoami(client)["user_id"] == str(user.pk)
+    assert "remembered" not in client.session
+
+
+def test_a_held_login_keeps_what_an_anonymous_session_held(client: Client) -> None:
+    """As Django's login() does: what a visitor's session held before they
+    signed in is still there once the code checks out."""
+    user = make_user()
+    add_totp(user)
+    csrf_post(client, "/remember/", {"value": "a visitor's"})
+
+    password_login(client)
+    assert client.session["remembered"] == "a visitor's"
+    csrf_post(client, "/auth/mfa/verify", {"code": code()})
+
+    assert whoami(client)["user_id"] == str(user.pk)
+    assert client.session["remembered"] == "a visitor's"
+
+
+def test_a_login_signal_sent_without_login_leaves_an_anonymous_session_alone(
+    client: Client,
+) -> None:
+    """A view that sends ``user_logged_in`` itself, as token logins do, gives
+    the session no new key and no user: it was not this user's session."""
+    add_totp(make_user())
+    csrf_post(client, "/remember/", {"value": "a visitor's"})
+
+    csrf_post(
+        client,
+        "/api/signal-login",
+        {"username": "person@example.com", "password": PASSWORD},
+    )
+
+    assert whoami(client)["authenticated"] is False
+    assert client.session["remembered"] == "a visitor's"
+
+
 def test_wrong_codes_lock_the_account(client: Client) -> None:
     user = make_user()
     add_totp(user)

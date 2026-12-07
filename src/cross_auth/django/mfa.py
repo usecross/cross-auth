@@ -212,6 +212,24 @@ class _Pending:
 _pending: WeakKeyDictionary[SessionBase, _Pending] = WeakKeyDictionary()
 
 
+def _already_signed_in(
+    request: HttpRequest, session: SessionBase, user: AbstractBaseUser
+) -> bool:
+    """Whether the session was signed in as ``user`` before this login.
+
+    ``login()`` gives an anonymous session a new key and empties another
+    user's, so only the user's own session holds them under the key the
+    request's cookie sent. A ``user_logged_in`` that was sent without
+    ``login()`` wrote no user into the session: it is not theirs either.
+    """
+    key = session.session_key
+    return (
+        key is not None
+        and key == request.COOKIES.get(settings.SESSION_COOKIE_NAME)
+        and str(session.get(SESSION_KEY)) == user._meta.pk.value_to_string(user)
+    )
+
+
 def _guard(
     sender: object,
     request: HttpRequest | None = None,
@@ -220,10 +238,13 @@ def _guard(
 ) -> None:
     """``user_logged_in`` receiver: hold back a login that needs a second factor.
 
-    ``login()`` has already given the session a new key and written the
-    user into it. Taking the user back out before ``SessionMiddleware``
-    saves the session means the database never holds a logged-in session
-    for them; the challenge keeps what the verify page needs to restore it.
+    ``login()`` has already written the user into the session, under a new
+    key if it was anonymous. Taking the user back out before
+    ``SessionMiddleware`` saves the session means the database never holds a
+    logged-in session for them; the challenge keeps what the verify page
+    needs to restore it. What an anonymous session held stays for the login
+    to pick up, as ``login()`` keeps it. A session that was this user's
+    already is ended, as a logout ends it.
     """
     if request is None or user is None:
         return
@@ -236,6 +257,7 @@ def _guard(
     if get_settings().mfa is None or mfa_checked.get():
         return
     mfa = _mfa(_mfa_context(request))
+    was_signed_in = _already_signed_in(request, session, user)
     try:
         mfa.check_sign_in(str(user.pk), None)
         return
@@ -250,6 +272,11 @@ def _guard(
         for key in (SESSION_KEY, BACKEND_SESSION_KEY, HASH_SESSION_KEY):
             session.pop(key, None)
         request.user = AnonymousUser()
+        if was_signed_in:
+            # It still holds what the user kept in it while signed in. Left
+            # anonymous, that would go to whoever logs in next in this
+            # browser: login() only empties a session that has a user.
+            session.flush()
         if isinstance(stopped, MFARequired):
             started = mfa.start_challenge(stopped, kind="framework", data=data)
             pending = _Pending(

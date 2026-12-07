@@ -1444,6 +1444,10 @@ longer needed for them.
   target as `next`. Requests that are not page navigations get
   `401 {"error": "mfa_required", "methods": [...], "verify_url": ...}`, with
   `"enrollment_required": true` for a user who has to set 2FA up first.
+- While such a login waits, the session is anonymous. It keeps what it held
+  before the login, as `login()` keeps an anonymous session's data. If the user
+  was already signed in when they logged in again, that session is ended as a
+  logout ends it, so its data is not left for the next user of the browser.
 - The verify page restores the login once the code checks out, records the
   method in the session's `mfa_method`, updates `last_login` and sends
   `mfa_verified`.

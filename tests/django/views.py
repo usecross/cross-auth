@@ -4,6 +4,7 @@ from typing import Any, cast
 from django.contrib.auth import aauthenticate, alogin, authenticate, login
 from django.http import HttpResponseRedirect
 from django.contrib.auth.decorators import login_required
+from django.contrib.auth.signals import user_logged_in
 from django.http import HttpRequest, HttpResponse, HttpResponseNotAllowed, JsonResponse
 from django.middleware.csrf import get_token
 
@@ -116,6 +117,18 @@ def two_logins(request: HttpRequest) -> HttpResponse:
         assert user is not None
         login(request, user)
     assert user is not None
+    return JsonResponse({"user_id": str(user.pk)})
+
+
+def signal_login(request: HttpRequest) -> HttpResponse:
+    """Sends ``user_logged_in`` itself, without ``login()``, as token logins do."""
+    user = authenticate(
+        request,
+        username=request.POST.get("username"),
+        password=request.POST.get("password"),
+    )
+    assert user is not None
+    user_logged_in.send(sender=user.__class__, request=request, user=user)
     return JsonResponse({"user_id": str(user.pk)})
 
 
