@@ -416,6 +416,11 @@ def resolve_config(config: MFAConfig) -> dict[str, Any]:
     if ":" in issuer:
         # Authenticator apps split the account's label at its first colon.
         raise ValueError("config['mfa']['issuer'] must not contain ':'")
+    verify_url = config.get("verify_url")
+    if verify_url is not None and (
+        not isinstance(verify_url, str) or not verify_url.strip()
+    ):
+        raise ValueError("config['mfa']['verify_url'] must be a non-empty string")
     resolved: dict[str, Any] = {**_DEFAULTS, **config}
     for key in (
         "challenge_ttl",
@@ -1043,7 +1048,9 @@ class MFA:
             user_id=user.id,
             type="totp",
             name=enrollment.name,
-            data={"secret": enrollment.secret},
+            # Sealed again: the enrollment may have started under a key that
+            # is no longer the first.
+            data={"secret": self.cipher.encrypt(secret)},
             created_at=_now(),
             last_used_step=step,
             recovery_code_hashes=[hash_recovery_code(c) for c in codes],

@@ -15,6 +15,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+import time_machine
 from asgiref.sync import async_to_sync
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -23,11 +24,12 @@ from django.core.exceptions import PermissionDenied
 from django.db import OperationalError, connection, connections, models, transaction
 from django.db.models import QuerySet
 from django.dispatch import Signal
+from django.template.loader import render_to_string
 from django.test import AsyncClient, Client, override_settings
 from django.utils import timezone as django_timezone
 
 from cross_auth import _totp
-from cross_auth._mfa import _Cipher, hash_recovery_code
+from cross_auth._mfa import MFA, _Cipher, hash_recovery_code
 from cross_auth.django import signals
 from cross_auth.django.checks import check_mfa_setup, check_settings
 from cross_auth.django.mfa import _revoke_challenges
@@ -295,15 +297,19 @@ def test_a_recovery_code_works_once(
 def test_a_code_cannot_be_used_twice(client: Client) -> None:
     user = make_user()
     add_totp(user)
-    current = code()
+    # The clock stands still: the second try is refused as used, not as old.
+    with time_machine.travel(datetime.now(tz=timezone.utc), tick=False):
+        current = code()
 
-    password_login(client)
-    assert csrf_post(client, "/auth/mfa/verify", {"code": current}).status_code == 303
+        password_login(client)
+        first = csrf_post(client, "/auth/mfa/verify", {"code": current})
+        assert first.status_code == 303
 
-    other = Client(enforce_csrf_checks=True)
-    password_login(other)
-    assert csrf_post(other, "/auth/mfa/verify", {"code": current}).status_code == 400
-    assert whoami(other)["authenticated"] is False
+        other = Client(enforce_csrf_checks=True)
+        password_login(other)
+        again = csrf_post(other, "/auth/mfa/verify", {"code": current})
+        assert again.status_code == 400
+        assert whoami(other)["authenticated"] is False
     del user
 
 
@@ -518,11 +524,11 @@ def test_turning_on_2fa(
     body = confirmed.json()
     assert body["factor"]["name"] == "Phone"
     assert len(body["recovery_codes"]) == 10
-    assert RecoveryCode.objects.filter(user=user).count() == 10
-    # Codes are stored hashed only.
-    assert not RecoveryCode.objects.filter(
-        code_hash__in=body["recovery_codes"]
-    ).exists()
+    # Codes are stored hashed only, and are the ones the user was given.
+    stored = RecoveryCode.objects.filter(user=user).values_list("code_hash", flat=True)
+    assert sorted(stored) == sorted(
+        hash_recovery_code(recovery_code) for recovery_code in body["recovery_codes"]
+    )
     assert [name for name, _ in received] == ["mfa_factor_added"]
     assert received[0][1]["enabled_mfa"] is True
 
@@ -1501,6 +1507,136 @@ def test_a_receiver_that_raises_does_not_take_the_code_back(client: Client) -> N
     assert finished.status_code == 303
     assert whoami(client)["authenticated"] is True
     assert RecoveryCode.objects.filter(used_at__isnull=True).count() == 0
+
+
+def _login_form(client: Client, email: str = "person@example.com") -> dict[str, str]:
+    client.get("/")
+    return {
+        "username": email,
+        "password": PASSWORD,
+        "csrfmiddlewaretoken": client.cookies["csrftoken"].value,
+    }
+
+
+def test_a_login_whose_challenge_cannot_be_stored_does_not_stand(
+    client: Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The user has left the session before the challenge is written."""
+    add_totp(make_user())
+
+    def down(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("the challenge store is down")
+
+    monkeypatch.setattr(MFA, "start_challenge", down)
+
+    # The view catches the error, so the session is saved.
+    response = client.post("/api/careful-login", _login_form(client))
+
+    assert response.status_code == 409
+    assert whoami(client)["authenticated"] is False
+
+
+def test_a_second_login_on_the_request_forgets_the_first_ones_challenge(
+    client: Client,
+) -> None:
+    add_totp(make_user())
+    second = make_user("other@example.com")
+    form = _login_form(client)
+
+    response = client.post(
+        "/api/two-logins",
+        {
+            "first": "person@example.com",
+            "second": "other@example.com",
+            "password": PASSWORD,
+            "csrfmiddlewaretoken": form["csrfmiddlewaretoken"],
+        },
+    )
+
+    assert (response.status_code, response.json()) == (200, {"user_id": str(second.pk)})
+    assert whoami(client)["user_id"] == str(second.pk)
+
+
+def test_a_json_client_gets_json_from_a_login_view_that_redirects(
+    client: Client,
+) -> None:
+    add_totp(make_user())
+
+    response = client.post(
+        "/accounts/login/?next=/private/",
+        _login_form(client),
+        headers={"Accept": "application/json"},
+    )
+
+    assert response.status_code == 401
+    assert response.json()["error"] == "mfa_required"
+    assert whoami(client)["authenticated"] is False
+
+
+def test_setting_2fa_up_ends_the_session_this_browser_still_had(
+    client: Client, google: FakeGoogle
+) -> None:
+    user = make_user()
+    connect(user)
+    client.force_login(user)  # before the rule
+    with _requiring():
+        response = sign_in(client, google, Account(email="person@example.com"))
+        assert response["Location"] == "/auth/mfa/verify"
+        assert whoami(client)["authenticated"] is True
+
+        shown = client.get("/auth/mfa/verify").context["enrollment"]
+        confirmed = csrf_post(
+            client,
+            "/auth/mfa/verify",
+            {"enrollment_id": shown.enrollment_id, "code": code(shown.secret)},
+        )
+        assert len(confirmed.context["recovery_codes"]) == 10
+        # 2FA is on: no session without it is left, in this browser either.
+        assert whoami(client)["authenticated"] is False
+
+        csrf_post(client, "/auth/mfa/verify")
+        assert whoami(client)["user_id"] == str(user.pk)
+
+
+def test_the_verify_page_sets_nothing_up_for_a_sign_in_abandoned_before_a_session(
+    client: Client,
+) -> None:
+    """As the functions and the JSON views: who signed in since is here now."""
+    abandoned = make_user()
+    make_user("other@example.com")
+    with _requiring("only_person"):
+        assert password_login(client).status_code == 303
+        shown = client.get("/auth/mfa/verify").context["enrollment"]
+        assert shown is not None
+        response = password_login(client, email="other@example.com")
+        assert response["Location"] == "/private/"
+
+        page = client.get("/auth/mfa/verify")
+        assert (page.context["expired"], page.context["enrollment"]) == (True, None)
+        refused = csrf_post(
+            client,
+            "/auth/mfa/verify",
+            {"enrollment_id": shown.enrollment_id, "code": code(shown.secret)},
+        )
+        assert refused.context["error"] == "invalid_challenge"
+
+    assert not MFAFactor.objects.filter(user=abandoned).exists()
+
+
+def test_the_verify_page_shows_new_recovery_codes_though_the_sign_in_expired() -> None:
+    """They are shown once: an expiry just after confirming must not hide them."""
+    page = render_to_string(
+        "cross_auth/mfa_verify.html",
+        {
+            "recovery_codes": ["aaaa-bbbb-cccc-dddd"],
+            "expired": True,
+            "login_url": "/accounts/login/",
+        },
+    )
+
+    assert "aaaa-bbbb-cccc-dddd" in page
+    assert "Sign in again" in page
+    assert "<form" not in page
 
 
 # An OAuth client's sign-in ---------------------------------------------------

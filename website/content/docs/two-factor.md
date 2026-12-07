@@ -69,7 +69,8 @@ auth = CrossAuth(
 
 The factor table's `user_id` must be a foreign key to your user table:
 `SQLModelMFAStorage` locks that user row so that two changes to one user's
-factors and recovery codes run one after the other. Any storage implementing the
+factors and recovery codes run one after the other. Create both tables, with
+your migrations, before you turn 2FA on. Any storage implementing the
 `MFAStorage` protocol works; the SQLModel one is built in.
 
 | Key                        | Default         | Meaning                                                                                                      |
@@ -166,8 +167,10 @@ setup, and `enrolled` once only step 3 is left.
 - Step 2 signs the user out of every session they have, as turning 2FA on from a
   session does: those signed in without a second factor. It does so then, not at
   step 3, so a user who leaves before finishing keeps none of them. The sign-in
-  holds no session yet, so its `session.revoke` hooks get the scope `"all"`.
-  Pass `revoke_other_sessions=False` to `confirm_totp_enrollment` to keep them.
+  holds no session yet, so its `session.revoke` hooks get the scope `"all"`; a
+  hook that refuses keeps the sessions, and the authenticator is stored either
+  way. Pass `revoke_other_sessions=False` to `confirm_totp_enrollment` to keep
+  them.
 - The user needs a verified email, as when they turn 2FA on themselves; without
   one, step 1 answers `email_not_verified`. Their sign-in cannot finish until
   the email is verified, or `allow_unverified_email` is set.
@@ -262,7 +265,11 @@ def login(request: Request, response: Response, form: LoginForm):
 def login_2fa(request: Request, response: Response, form: CodeForm):
     try:
         auth.complete_mfa_login(
-            request, form.challenge, response=response, code=form.code
+            request,
+            form.challenge,
+            response=response,
+            code=form.code,  # or None
+            recovery_code=form.recovery_code,  # or None
         )
     except CrossAuthException as error:
         return JSONResponse({"error": error.error}, status_code=error.status_code)
@@ -314,11 +321,12 @@ person has already started:
 
 It does so also when the user has no other session, so call
 `revoke_all_sessions()` after a password reset. The waiting sign-in then gets
-`invalid_challenge`, as an expired one does, and must start again; its code is
-not checked. A revocation that lands while a code is being checked ends that
-sign-in too: the session or authorization code it just stored is revoked, and it
-gets `invalid_challenge`. Revoking one session (`revoke_session()`,
-`DELETE /sessions/{session_id}`) leaves waiting sign-ins alone.
+`invalid_challenge`, as an expired one does (`invalid_grant` from `/token`), and
+must start again; its code is not checked. A revocation that lands while a code
+is being checked ends that sign-in too: the session or authorization code it
+just stored is revoked, and it gets `invalid_challenge`. Revoking one session
+(`revoke_session()`, `DELETE /sessions/{session_id}`) leaves waiting sign-ins
+alone.
 
 ## Hooks
 

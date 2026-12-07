@@ -52,6 +52,7 @@ from django.contrib.auth import (
     SESSION_KEY,
     get_user_model,
     load_backend,
+    logout,
 )
 from django.contrib.auth.base_user import AbstractBaseUser
 from django.contrib.auth.decorators import login_not_required
@@ -59,6 +60,7 @@ from django.contrib.auth.models import AnonymousUser, update_last_login
 from django.contrib.sessions.backends.base import SessionBase
 from django.contrib.auth.views import redirect_to_login
 from django.db import transaction
+from django.db.models.query_utils import DeferredAttribute
 from django.http import (
     Http404,
     HttpRequest,
@@ -229,34 +231,38 @@ def _guard(
     # Every login starts without a second factor: only a completed challenge,
     # or Cross Auth's own login just after this, sets the marker again.
     session.pop(MFA_METHOD_SESSION_KEY, None)
+    # And without the result of an earlier login on this request.
+    _pending.pop(session, None)
     if get_settings().mfa is None or mfa_checked.get():
         return
     mfa = _mfa(_mfa_context(request))
     try:
         mfa.check_sign_in(str(user.pk), None)
         return
-    except MFARequired as required:
-        started = mfa.start_challenge(
-            required,
-            kind="framework",
-            data={
-                "backend": session.get(BACKEND_SESSION_KEY),
-                "hash": session.get(HASH_SESSION_KEY),
-            },
-        )
-        pending = _Pending(
-            challenge=started.challenge,
-            methods=started.methods,
-            enrollment_required=started.enrollment_required,
-            cookie_name=mfa.challenge_cookie,
-            cookie_max_age=mfa.challenge_ttl,
-        )
-    except CrossAuthException as error:
-        pending = _Pending(challenge=None, error=error)
-
-    for key in (SESSION_KEY, BACKEND_SESSION_KEY, HASH_SESSION_KEY):
-        session.pop(key, None)
-    request.user = AnonymousUser()
+    except Exception as stopped:
+        # Whatever stopped the check, the login does not stand: the user
+        # leaves the session before anything else can fail, so a view that
+        # catches the error cannot have the session saved with them in it.
+        data = {
+            "backend": session.get(BACKEND_SESSION_KEY),
+            "hash": session.get(HASH_SESSION_KEY),
+        }
+        for key in (SESSION_KEY, BACKEND_SESSION_KEY, HASH_SESSION_KEY):
+            session.pop(key, None)
+        request.user = AnonymousUser()
+        if isinstance(stopped, MFARequired):
+            started = mfa.start_challenge(stopped, kind="framework", data=data)
+            pending = _Pending(
+                challenge=started.challenge,
+                methods=started.methods,
+                enrollment_required=started.enrollment_required,
+                cookie_name=mfa.challenge_cookie,
+                cookie_max_age=mfa.challenge_ttl,
+            )
+        elif isinstance(stopped, CrossAuthException):
+            pending = _Pending(challenge=None, error=stopped)
+        else:
+            raise
     _pending[session] = pending
 
 
@@ -333,8 +339,9 @@ class MFAMiddleware(MiddlewareMixin):
         location = (
             response.get("Location") if 300 <= response.status_code < 400 else None
         )
-        navigating = location is not None or (
-            request.method == "POST" and not _wants_json(request)
+        # A client that asks for JSON gets it, whatever the view answered.
+        navigating = not _wants_json(request) and (
+            location is not None or request.method == "POST"
         )
 
         if pending.error is not None:
@@ -439,10 +446,13 @@ class DjangoMFASessions:
         store = self.request.session
         if not isinstance(user, DjangoUser) or not isinstance(store, SessionStore):
             return
-        # The request's own session stays, as for revoke_other_sessions:
-        # it is the waiting login's browser, and is the user's only if that
-        # browser was still signed in as them. The login itself goes on.
         revoke_sessions_but_this(self.request, store, user.native, waiting_logins=False)
+        # And this browser's, if it was still signed in as them: that session
+        # has no second factor either. The waiting login is in its challenge
+        # cookie, not in the session, and goes on.
+        native = user.native
+        if str(store.get(SESSION_KEY)) == native._meta.pk.value_to_string(native):
+            logout(self.request)
 
 
 class _FormRequestAdapter(DjangoHTTPRequestAdapter):
@@ -746,7 +756,8 @@ def _verify_page(
     """
     context = _mfa_context(request)
     token = request.COOKIES.get(_mfa(context).challenge_cookie)
-    pending = flow.get_pending_mfa(context, token)
+    # None too for a sign-in abandoned before a user signed in here.
+    pending = get_pending_mfa(request)
     if pending is None and error is None:
         error = "invalid_challenge"
     if (
@@ -889,7 +900,8 @@ def _restore(request: HttpRequest, finished: flow.Finished) -> AbstractBaseUser:
         session._logged_in()
     request.user = native
     rotate_token(request)
-    if hasattr(native, "last_login"):
+    # As apps.py registers Django's receiver: only for a last_login field.
+    if isinstance(getattr(type(native), "last_login", None), DeferredAttribute):
         update_last_login(type(native), native)
     return native
 
@@ -930,6 +942,11 @@ def _verify_post(request: HttpRequest) -> HttpResponse:
         recovery_code = fields.get("recovery_code") or None
         enrollment_id = fields.get("enrollment_id")
         if isinstance(enrollment_id, str) and enrollment_id:
+            if not fields.get("challenge") and get_pending_mfa(request) is None:
+                # The cookie's sign-in was abandoned: a user signed in since.
+                raise CrossAuthException(
+                    "invalid_challenge", "This sign-in has expired; sign in again"
+                )
             return _confirm_setup(request, context, token, enrollment_id, code)
         finished = flow.finish_challenge(
             http,

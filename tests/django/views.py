@@ -88,6 +88,37 @@ def api_login(request: HttpRequest) -> HttpResponse:
     return JsonResponse({"user_id": str(user.pk)})
 
 
+def careful_login(request: HttpRequest) -> HttpResponse:
+    """A JSON password login that answers a failed ``login()`` itself."""
+    user = authenticate(
+        request,
+        username=request.POST.get("username"),
+        password=request.POST.get("password"),
+    )
+    assert user is not None
+    try:
+        login(request, user)
+    except RuntimeError:
+        # Not a 5xx: Django's session middleware saves the session.
+        return JsonResponse({"error": "try_again"}, status=409)
+    return JsonResponse({"user_id": str(user.pk)})
+
+
+def two_logins(request: HttpRequest) -> HttpResponse:
+    """Logs in ``first``, then ``second``, on one request."""
+    user = None
+    for field in ("first", "second"):
+        user = authenticate(
+            request,
+            username=request.POST.get(field),
+            password=request.POST.get("password"),
+        )
+        assert user is not None
+        login(request, user)
+    assert user is not None
+    return JsonResponse({"user_id": str(user.pk)})
+
+
 class _WrappedRequest:
     """A wrapper around the request, shaped like Django REST framework's."""
 

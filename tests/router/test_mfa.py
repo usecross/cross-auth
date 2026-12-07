@@ -81,6 +81,14 @@ class MFATestRecoveryCode(SQLModelRecoveryCode, table=True):
     user_id: str = Field(foreign_key="mfa_test_user.id", index=True)
 
 
+class MFATestIntRecoveryCode(SQLModelRecoveryCode, table=True):
+    """Recovery codes whose ``user_id`` is not the factor table's type."""
+
+    __tablename__ = "mfa_test_int_recovery_code"
+    id: int | None = Field(default=None, primary_key=True)
+    user_id: int = Field(index=True)
+
+
 @pytest.fixture(autouse=True)
 def _start_of_a_totp_step() -> Iterator[None]:
     """Freeze each test one second into a TOTP step.
@@ -2541,7 +2549,11 @@ def test_a_verify_hook_that_raises_does_not_take_the_code_back(
             client.post("/login/2fa", json=answer)
         assert len(session_storage.records) == before
 
-        again = client.post("/login/2fa", json=answer)
+        # The second factor is kept, not checked again: a code that would
+        # be refused finishes the sign-in.
+        again = client.post(
+            "/login/2fa", json={"challenge": challenge, "code": "000000"}
+        )
 
     assert again.status_code == 200, again.text
     assert newest(session_storage).mfa_method == "totp"
@@ -2608,3 +2620,72 @@ def test_a_code_refused_while_locked_is_reported_by_its_method(
 
     assert locked.value.error == "mfa_locked"
     assert refused == [("totp", "invalid_code"), ("totp", "locked")]
+
+
+def test_an_empty_verify_url_is_refused(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+) -> None:
+    """It would send a provider sign-in that needs its code nowhere."""
+    with pytest.raises(ValueError, match="verify_url"):
+        make_auth(
+            engine,
+            secondary_storage,
+            accounts_storage,
+            session_storage,
+            fake_provider,
+            verify_url=" ",
+        )
+
+
+def test_both_2fa_tables_hold_the_same_user_ids(engine: Any) -> None:
+    """PostgreSQL refuses to compare a text column with an integer."""
+    with pytest.raises(TypeError, match="must have the type of"):
+        SQLModelMFAStorage(
+            MFATestFactor,
+            MFATestIntRecoveryCode,
+            session_factory=lambda: Session(engine),
+        )
+
+
+def test_an_enrollment_started_under_an_older_key_is_stored_under_the_first(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+) -> None:
+    """So dropping the older key cannot break an authenticator set up meanwhile."""
+    storages = (
+        engine,
+        secondary_storage,
+        accounts_storage,
+        session_storage,
+        fake_provider,
+    )
+    old = make_auth(*storages, requires_mfa=_everyone)
+    new = make_auth(
+        *storages, requires_mfa=_everyone, secret_keys=["new-key", "test-key"]
+    )
+    challenge = _paused(old)
+    with app_for(old) as client:
+        started = client.post("/mfa/totp/enroll", json={"challenge": challenge}).json()
+    with app_for(new) as client:
+        confirmed = client.post(
+            "/mfa/totp/confirm",
+            json={
+                "challenge": challenge,
+                "enrollment_id": started["enrollment_id"],
+                "code": code_now(started["secret"]),
+            },
+        )
+    assert confirmed.status_code == 201, confirmed.text
+
+    rotated = make_auth(*storages, secret_keys=["new-key"])
+    _, record = rotated.verify_mfa(
+        _paused(rotated), code=code_now(started["secret"], 1)
+    )
+    assert record.mfa_method == "totp"

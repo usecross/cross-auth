@@ -1467,6 +1467,13 @@ class SQLModelAccountsStorage(
         return statement
 
 
+def _python_type(model: type[SQLModel], field: str) -> type | None:
+    try:
+        return _column(model, field).type.python_type
+    except NotImplementedError:
+        return None
+
+
 def _prepare_factor(record: MFAFactorModelT) -> MFAFactorModelT:
     times = {
         "created_at": record.created_at,
@@ -1524,6 +1531,13 @@ class SQLModelMFAStorage(
         _validate_model(
             recovery_code_model, SQLModelRecoveryCode, columns=("id", "user_id")
         )
+        if _python_type(factor_model, "user_id") != _python_type(
+            recovery_code_model, "user_id"
+        ):
+            raise TypeError(
+                f"{recovery_code_model.__name__}.user_id must have the type of "
+                f"{factor_model.__name__}.user_id: both hold the same user IDs"
+            )
         if not _column(factor_model, "user_id").foreign_keys:
             raise TypeError(
                 f"{factor_model.__name__}.user_id must be a foreign key to the "

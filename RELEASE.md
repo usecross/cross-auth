@@ -47,10 +47,11 @@ regenerate recovery codes or remove a factor.
 - `reauthenticate(password=...)` checks the password with `CrossAuth`'s
   `password_hasher`, as sign-in does; Django checks it with `check_password()`.
 - Revoking a user's sessions also ends their sign-ins that are waiting for a
-  code, which then answer `invalid_challenge`: `change_password()`,
-  `revoke_all_sessions()`, `revoke_other_sessions()`,
-  `POST /sessions/revoke-others`, `POST /logout` with `{"scope": "all"}`, and
-  Django's `revoke_other_sessions()`. Revoking one session does not.
+  code, which then answer `invalid_challenge`: `change_password()` (unless
+  called with `revoke_other_sessions=False`), `revoke_all_sessions()`,
+  `revoke_other_sessions()`, `POST /sessions/revoke-others`, `POST /logout` with
+  `{"scope": "all"}`, and Django's `revoke_other_sessions()`. Revoking one
+  session does not.
 - SQLModel: `SQLModelMFAFactor`, `SQLModelRecoveryCode` and
   `SQLModelMFAStorage`, whose factor table's `user_id` must be a foreign key to
   your user table; `SQLModelSession` gains `mfa_method`. Before you deploy, add

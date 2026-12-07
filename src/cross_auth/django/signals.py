@@ -180,8 +180,10 @@ login's user. No ``provider``.
 
 mfa_verified = Signal()
 """Sent once a sign-in that needed two-factor authentication passed it and
-the user is logged in: the full sign-in, where ``user_logged_in`` marks only
-the first factor for users with 2FA.
+the user is logged in: the full sign-in. For users with 2FA, Django's
+``user_logged_in`` marks only the first factor of a login through
+``login()``; for a Cross Auth provider sign-in it too is sent once the second
+factor passed.
 
 Arguments: ``user``, the native user, and ``method``, ``"totp"`` or
 ``"recovery_code"``. Not sent for an OAuth client's sign-in, which logs no one

@@ -1467,21 +1467,24 @@ CROSS_AUTH = {
 ```
 
 Your view reads the waiting sign-in with `get_pending_mfa()` and renders a form
-for each method. The forms post `code` or `recovery_code`, and `next`, to
-`cross_auth:mfa_verify`, which finishes the sign-in. A wrong code comes back to
-your page with `?error=` (such as `invalid_code` or `mfa_locked`) and `next`.
+for each of its `methods`. The forms post `code` or `recovery_code`, and `next`,
+to `cross_auth:mfa_verify`, which finishes the sign-in. A wrong code comes back
+to your page with `?error=` (such as `invalid_code` or `mfa_locked`) and `next`.
 
 ```python
+from django.shortcuts import render
+
 from cross_auth.django.mfa import get_pending_mfa
 
 
 def two_factor_verify(request):
-    pending = get_pending_mfa(request)  # None: expired, sign in again
     return render(
         request,
         "two_factor_verify.html",
         {
-            "methods": pending.methods if pending else [],  # "totp", "recovery_code"
+            # None: expired, sign in again. Else its methods ("totp",
+            # "recovery_code"), enrollment_required and enrolled.
+            "pending": get_pending_mfa(request),
             "error": request.GET.get("error"),
             "next": request.GET.get("next", ""),
         },

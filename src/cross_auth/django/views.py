@@ -606,7 +606,11 @@ def _email_verified(user: User) -> bool:
     native = _native(user)
     if not user.email:
         return False
-    return models.SocialAccount.objects.filter(
+    # Where the sign-in wrote it: a replica may not have it yet.
+    accounts = models.SocialAccount.objects.using(
+        router.db_for_write(models.SocialAccount)
+    )
+    return accounts.filter(
         user=native, provider_email_verified=True, provider_email__iexact=user.email
     ).exists()
 

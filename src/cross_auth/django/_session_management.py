@@ -294,7 +294,8 @@ def revoke_sessions_but_this(
     What ``revoke_other_sessions`` does, for a user who need not be signed
     in on the request. A login that turned 2FA on before it finished holds
     no session yet, so this ends its user's sessions everywhere but in its
-    own browser. It passes ``waiting_logins=False``: it is itself a login
+    own browser, whose session the caller ends when it is still the user's.
+    It passes ``waiting_logins=False``: it is itself a login
     waiting to finish, and turning 2FA on already ended the user's others.
     """
     _send(

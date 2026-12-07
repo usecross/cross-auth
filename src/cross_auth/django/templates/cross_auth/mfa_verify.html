@@ -19,20 +19,24 @@
     {% elif error %}
       <p role="alert">This sign-in has expired.</p>
     {% endif %}
-    {% if expired %}
-      <p><a href="{{ login_url }}">Sign in again</a></p>
-    {% elif recovery_codes %}
+    {% if recovery_codes %}
       <p>Two-factor authentication is on. Save these recovery codes: each one signs you in once if you lose your authenticator app, and they are not shown again.</p>
       <ul>
         {% for recovery_code in recovery_codes %}
           <li><code>{{ recovery_code }}</code></li>
         {% endfor %}
       </ul>
-      <form method="post" action="{% url 'cross_auth:mfa_verify' %}">
-        {% csrf_token %}
-        <input type="hidden" name="next" value="{{ next }}">
-        <button type="submit">I have saved them: continue</button>
-      </form>
+      {% if expired %}
+        <p><a href="{{ login_url }}">Sign in again</a></p>
+      {% else %}
+        <form method="post" action="{% url 'cross_auth:mfa_verify' %}">
+          {% csrf_token %}
+          <input type="hidden" name="next" value="{{ next }}">
+          <button type="submit">I have saved them: continue</button>
+        </form>
+      {% endif %}
+    {% elif expired %}
+      <p><a href="{{ login_url }}">Sign in again</a></p>
     {% elif enrolled %}
       <p>Two-factor authentication is on.</p>
       <form method="post" action="{% url 'cross_auth:mfa_verify' %}">
