@@ -938,6 +938,31 @@ def test_token_names_a_revoked_sign_in_invalid_grant(
     assert refused.json()["error"] == "invalid_grant"
 
 
+def test_a_sign_in_started_under_another_spelling_of_the_id_is_revoked_too(
+    auth: CrossAuth,
+    enrolled: tuple[str, list[str]],
+    accounts_storage: MemoryAccountsStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Storage may resolve several spellings to one account, as an integer or
+    UUID key does. The challenge is the account's, under the account's id."""
+    secret, _ = enrolled
+    find = accounts_storage.find_user_by_id
+    monkeypatch.setattr(
+        accounts_storage, "find_user_by_id", lambda id: find(str(id).lower())
+    )
+    with pytest.raises(MFARequired) as paused:
+        auth.issue_session_token("TEST")
+    assert paused.value.challenge is not None
+
+    auth.revoke_all_sessions(user_id="test")
+
+    with pytest.raises(CrossAuthException) as revoked:
+        auth.verify_mfa(paused.value.challenge, code=code_now(secret, 1))
+    assert revoked.value.error == "invalid_challenge"
+    assert paused.value.user_id == "test"
+
+
 def test_a_sign_in_started_after_the_revocation_finishes(
     auth: CrossAuth, enrolled: tuple[str, list[str]]
 ) -> None:

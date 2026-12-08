@@ -546,6 +546,10 @@ class MFA:
         user = self.accounts_storage.find_user_by_id(user_id)
         if user is None:
             raise sign_in_refused()
+        # The account's own id from here on: storage may resolve several
+        # spellings to one account, and a revocation writes its marker under
+        # the account's.
+        user_id = str(user.id)
         factors = self.storage.list_factors(user.id)
         if self.requires_mfa is not None:
             required = self.requires_mfa(user, login_method)
@@ -561,7 +565,7 @@ class MFA:
         if not required:
             return
         raise MFARequired(
-            user_id=str(user_id),
+            user_id=user_id,
             login_method=login_method,
             methods=self._methods(user.id, factors),
             # Read now, as the first factor passes, not when the challenge is
