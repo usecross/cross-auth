@@ -41,6 +41,13 @@ export default function Enroll(props: Props) {
             Or enter this key by hand:{" "}
             <code data-testid="totp-secret">{props.secret}</code>
           </p>
+          {/* The same URI as the QR code, as a link: an authenticator or
+              password manager on this device sets the code up from it. */}
+          {props.otpauth_uri && (
+            <p>
+              <a href={props.otpauth_uri}>Open in an authenticator app on this device</a>
+            </p>
+          )}
           <PostForm action={props.urls.confirm} csrfToken={csrfToken} className="stack">
             <input type="hidden" name="enrollment_id" value={props.enrollment_id} />
             <input type="hidden" name="secret" value={props.secret} />

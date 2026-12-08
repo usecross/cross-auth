@@ -158,6 +158,10 @@ export function createBrowserApp(
 async function confirmFirstCode(page: Page): Promise<TwoFactorEnrollment> {
   // The QR code is rendered by the app itself, as an inline SVG.
   await expect(page.getByTestId("totp-qr").locator("svg")).toBeVisible()
+  // The same URI is a link, for an authenticator app on this device.
+  await expect(
+    page.getByRole("link", { name: "Open in an authenticator app on this device" }),
+  ).toHaveAttribute("href", /^otpauth:\/\/totp\//)
   const secret = (await page.getByTestId("totp-secret").textContent())?.trim()
   if (!secret) throw new Error("The enrollment page showed no key")
   const step = currentStep()
