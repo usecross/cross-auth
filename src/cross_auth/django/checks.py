@@ -28,7 +28,6 @@ _REQUIRED_MIDDLEWARE = (
 _MFA_APPS = ("django_otp", "two_factor", "allauth.mfa", "mfa")
 
 
-@checks.register(checks.Tags.compatibility)
 def check_settings(**kwargs: Any) -> list[checks.CheckMessage]:
     try:
         get_settings()
@@ -37,7 +36,6 @@ def check_settings(**kwargs: Any) -> list[checks.CheckMessage]:
     return []
 
 
-@checks.register(checks.Tags.security)
 def check_login_setup(**kwargs: Any) -> list[checks.CheckMessage]:
     messages: list[checks.CheckMessage] = []
     if BACKEND not in settings.AUTHENTICATION_BACKENDS:
@@ -99,7 +97,6 @@ def check_login_setup(**kwargs: Any) -> list[checks.CheckMessage]:
 MFA_MIDDLEWARE = "cross_auth.django.mfa.MFAMiddleware"
 
 
-@checks.register(checks.Tags.security)
 def check_mfa_setup(**kwargs: Any) -> list[checks.CheckMessage]:
     try:
         mfa = get_settings().mfa
@@ -151,7 +148,6 @@ def check_mfa_setup(**kwargs: Any) -> list[checks.CheckMessage]:
     return messages
 
 
-@checks.register(checks.Tags.compatibility)
 def check_session_setup(**kwargs: Any) -> list[checks.CheckMessage]:
     messages: list[checks.CheckMessage] = []
     engine = settings.SESSION_ENGINE == SESSION_ENGINE
@@ -199,3 +195,11 @@ def check_session_setup(**kwargs: Any) -> list[checks.CheckMessage]:
             )
         )
     return messages
+
+
+# Registered by call, not as decorators: django-stubs types a decorated check
+# as a wrapper, and ty then rejects direct calls to it.
+checks.register(check_settings, checks.Tags.compatibility)
+checks.register(check_login_setup, checks.Tags.security)
+checks.register(check_mfa_setup, checks.Tags.security)
+checks.register(check_session_setup, checks.Tags.compatibility)

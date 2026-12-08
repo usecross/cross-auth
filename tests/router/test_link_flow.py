@@ -419,8 +419,10 @@ def test_finalize_link_rejects_wrong_provider_without_consuming(
 ):
     from .conftest import FakeProvider
 
-    other = FakeProvider(client_id="other")
-    other.id = "other"
+    class OtherProvider(FakeProvider):
+        id = "other"
+
+    other = OtherProvider(client_id="other")
     auth = build_auth(providers=[other], config={"account_linking": {"enabled": True}})
     app = FastAPI()
     app.include_router(auth.router)

@@ -98,9 +98,11 @@ class CallbackData(BaseModel):
 
 class OAuth2Provider:
     id: ClassVar[str]
-    authorization_endpoint: ClassVar[str]
-    token_endpoint: ClassVar[str]
-    user_info_endpoint: ClassVar[str | None]
+    # Class defaults that a provider instance may override, as
+    # GitHubProvider(token_endpoint=...) does.
+    authorization_endpoint: str
+    token_endpoint: str
+    user_info_endpoint: str | None
     scopes: ClassVar[list[str]]
     supports_pkce: ClassVar[bool]
 

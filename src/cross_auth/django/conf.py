@@ -402,11 +402,7 @@ def _mfa_settings(value: Mapping[Any, object]) -> MFASettings:
         config["decrypt"] = functions["decrypt"]
     try:
         # Checked with stand-in keys: the real ones come from SECRET_KEY.
-        resolve_config(
-            cast(
-                MFAConfig, {**config, **({} if custom else {"secret_keys": ["check"]})}
-            )
-        )
+        resolve_config({**config, **({} if custom else {"secret_keys": ["check"]})})
     except ValueError as error:
         raise ImproperlyConfigured(
             str(error).replace("config['mfa']", "CROSS_AUTH['MFA']")

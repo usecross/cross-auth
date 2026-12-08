@@ -32,6 +32,21 @@ def test_invalid_settings_are_errors(value: object, message: str) -> None:
     assert message in errors[0].msg
 
 
+def _run_ids(tag: str) -> list[str]:
+    return [message.id or "" for message in checks.run_checks(tags=[tag])]
+
+
+def test_django_runs_each_check_under_its_tag() -> None:
+    with override_settings(CROSS_AUTH={"PASSWORD_LOGN": False}):
+        assert "cross_auth.E001" in _run_ids(checks.Tags.compatibility)
+    with override_settings(
+        AUTHENTICATION_BACKENDS=["django.contrib.auth.backends.ModelBackend"]
+    ):
+        assert "cross_auth.E002" in _run_ids(checks.Tags.security)
+    with override_settings(SESSION_ENGINE="cross_auth.django.sessions"):
+        assert "cross_auth.W002" in _run_ids(checks.Tags.compatibility)
+
+
 def test_core_imports_without_django() -> None:
     code = (
         "import sys, cross_auth, cross_auth.social_providers.google; "

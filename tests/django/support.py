@@ -32,9 +32,9 @@ def make_user(
     """Create a user the way the application itself would."""
     user: AbstractBaseUser
     if CUSTOM_USER:
-        from tests.django.custom_user.models import User as CustomUser
+        from tests.django.custom_user.models import user_manager
 
-        user = CustomUser.objects.db_manager(using).create_user(
+        user = user_manager(using).create_user(
             email, display_name="Test", password=password
         )
     else:
@@ -44,7 +44,8 @@ def make_user(
             email, email=email, password=password
         )
     if not is_active:
-        user.is_active = False
+        # ty cannot assign through django-stubs' BooleanField descriptor.
+        user.is_active = False  # ty: ignore[invalid-assignment]
         user.save(using=using)
     return user
 

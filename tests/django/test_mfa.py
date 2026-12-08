@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -1187,7 +1187,7 @@ def test_verify_works_with_atomic_requests(
 
 
 @contextmanager
-def _user_row_locked(user: AbstractBaseUser) -> Iterator[None]:
+def _user_row_locked(user: AbstractBaseUser) -> Generator[None, None, None]:
     """Hold the user's row lock from another connection, as a concurrent 2FA
     change of theirs does."""
     held = threading.Event()
@@ -1729,7 +1729,7 @@ def test_the_verify_page_shows_new_recovery_codes_though_the_sign_in_expired() -
 
 
 @contextmanager
-def _oauth_server() -> Iterator[None]:
+def _oauth_server() -> Generator[None, None, None]:
     """The OAuth server on top of the 2FA settings in force."""
     clients.reset()
     server = {"get_client": "tests.django.clients.get_client"}

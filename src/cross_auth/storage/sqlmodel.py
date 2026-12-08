@@ -3,7 +3,7 @@ from __future__ import annotations
 import copy
 import logging
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -22,6 +22,7 @@ try:
     )
     from sqlalchemy.engine import Connection
     from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+    from sqlalchemy.orm import class_mapper
     from sqlalchemy.orm.attributes import set_committed_value
     from sqlmodel import Session, SQLModel, col, select
     from sqlmodel.sql.expression import SelectOfScalar
@@ -267,7 +268,7 @@ class _SQLModelStorageBase:
         callback()
 
     @contextmanager
-    def _open_session(self) -> Iterator[Session]:
+    def _open_session(self) -> Generator[Session, None, None]:
         session = self.session_factory()
         # Each operation must own its transaction so that it has committed when
         # it returns and on_commit can run after hooks immediately. A session
@@ -802,7 +803,7 @@ class SQLModelAccountsStorage(
         return bound
 
     @contextmanager
-    def _open_read_session(self) -> Iterator[Session]:
+    def _open_read_session(self) -> Generator[Session, None, None]:
         if self._read_session is not None:
             yield self._read_session
             return
@@ -906,7 +907,7 @@ class SQLModelAccountsStorage(
         # values: each is set to itself.
         preserved = {
             attribute.key: attribute.columns[0]
-            for attribute in inspect(model).column_attrs
+            for attribute in class_mapper(model).column_attrs
             if attribute.columns[0].onupdate is not None
             and attribute.key != "hashed_password"
         }
@@ -1253,7 +1254,7 @@ class SQLModelAccountsStorage(
         if user_id is _NO_MATCH or account_id is _NO_MATCH:
             return "not_found"
 
-        user_table = inspect(self.UserModel).local_table
+        user_table = class_mapper(self.UserModel).local_table
         user_id_column = _column(self.UserModel, "id")
         preserved = {
             column: column
@@ -1267,7 +1268,7 @@ class SQLModelAccountsStorage(
                 select(self.UserModel).where(user_id_column == user_id)
             ).with_only_columns(user_id_column)
             reserved = session.connection().execute(
-                update(user_table)
+                update(self.UserModel)
                 .where(user_id_column.in_(eligible_user_ids))
                 .values(preserved)
             )
