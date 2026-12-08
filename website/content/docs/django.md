@@ -1051,8 +1051,10 @@ class ChangePassword(PasswordChangeView):
         return response
 ```
 
-`revoke_other_sessions` needs Cross Auth's [session engine](#sessions). With
-another engine, revoke the tokens through the storage:
+With [two-factor authentication](#how-sign-in-works) on, call it outside a
+transaction. `revoke_other_sessions` needs Cross Auth's
+[session engine](#sessions). With another engine, revoke the tokens through the
+storage:
 
 ```python
 from django.utils import timezone
@@ -1326,13 +1328,15 @@ and has to sign in and connect the provider instead.
   lets those sessions work again.
 - **Transactions.** Each step commits on its own. Cross Auth's views opt out of
   `ATOMIC_REQUESTS`, and raise `ImproperlyConfigured` if they run inside another
-  transaction, such as one opened by middleware. Accounts storage captures the
-  user model's write alias at construction and requires `SocialAccount` to share
-  it. Each storage uses its captured authoritative write alias for reads,
-  mutations, transactions and commit callbacks, rather than following later
-  routing changes or reading from replicas. Custom user factories must use
-  [the supplied `using` alias](#custom-user-models) to join the signup
-  transaction.
+  transaction, such as one opened by middleware. The
+  [2FA](#two-factor-authentication) views do not raise there, but rely on each
+  step committing just the same: do not wrap them in a transaction. Accounts
+  storage captures the user model's write alias at construction and requires
+  `SocialAccount` to share it. Each storage uses its captured authoritative
+  write alias for reads, mutations, transactions and commit callbacks, rather
+  than following later routing changes or reading from replicas. Custom user
+  factories must use [the supplied `using` alias](#custom-user-models) to join
+  the signup transaction.
 - **Concurrency.** A database constraint gives each Google account one owner,
   and sign-in state is consumed by exactly one request. When two first sign-ins
   with the same email finish at once, one creates the user and the other shows
@@ -1454,6 +1458,13 @@ longer needed for them.
 - A password login waiting for its code ends when the user's password changes,
   and every waiting sign-in ends when `revoke_other_sessions()` signs the user
   out elsewhere: the verify page then says the sign-in has expired.
+- Call `revoke_other_sessions()` and `confirm_totp_enrollment()` outside a
+  transaction. Inside one, such as the one `ATOMIC_REQUESTS` opens around a
+  view, other requests see that the user's waiting sign-ins have ended only once
+  it commits, so a sign-in that finishes just before the commit can still go
+  through. Mark the view with
+  [`non_atomic_requests`](https://docs.djangoproject.com/en/5.2/topics/db/transactions/#django.db.transaction.non_atomic_requests)
+  to rule that out.
 
 So for a user with 2FA, `user_logged_in` means the password passed;
 `mfa_verified` means a full sign-in. Code that runs in a login view after
