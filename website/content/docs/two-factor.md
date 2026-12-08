@@ -325,7 +325,7 @@ It does so also when the user has no other session, so call
 `invalid_challenge`, as an expired one does (`invalid_grant` from `/token`), and
 must start again; its code is not checked. A revocation that lands while a code
 is being checked ends that sign-in too: the session or authorization code it
-just stored is revoked, and it gets `invalid_challenge`. The exception is what a
+just stored is revoked, and it gets the same error. The exception is what a
 [custom `token_issuer`](/docs/oauth#custom-token-issuers) stored for that
 sign-in, which Cross-Auth does not track: the client still gets the error and no
 token, but a session the issuer created with `issue_session_token()` stays until

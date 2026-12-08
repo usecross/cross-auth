@@ -1559,11 +1559,19 @@ def _client_verify_page(
 
 @respx.mock
 @pytest.mark.parametrize(
-    "finish",
-    [_verify_mfa, _complete_mfa_login, _mfa_grant, _verify_page, _client_verify_page],
+    ("finish", "error"),
+    [
+        (_verify_mfa, "invalid_challenge"),
+        (_complete_mfa_login, "invalid_challenge"),
+        # /token names it as it names an mfa_token revoked before the request.
+        (_mfa_grant, "invalid_grant"),
+        (_verify_page, "invalid_challenge"),
+        (_client_verify_page, "invalid_challenge"),
+    ],
 )
 def test_a_revocation_while_the_code_is_checked_leaves_no_credential(
     finish: Finish,
+    error: str,
     auth: CrossAuth,
     enrolled: tuple[str, list[str]],
     accounts_storage: MemoryAccountsStorage,
@@ -1584,7 +1592,7 @@ def test_a_revocation_while_the_code_is_checked_leaves_no_credential(
     with app_for(auth) as client:
         refused = finish(auth, client, secret, revoke_once_the_code_passes)
 
-    assert refused == ("invalid_challenge", 400)
+    assert refused == (error, 400)
     assert all(record.revoked_at for record in session_storage.records.values())
     assert not [key for key in secondary_storage.data if key.startswith("oauth:code:")]
 

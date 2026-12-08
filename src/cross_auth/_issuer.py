@@ -468,9 +468,11 @@ class Issuer:
                     ).model_dump_json(exclude_none=True),
                     headers={"Content-Type": "application/json"},
                 )
+            # OAuth's name for a grant that failed or is gone: a wrong code,
+            # or an mfa_token that ended while its code was checked.
+            gone = e.error in ("invalid_code", "invalid_challenge")
             return self._error_response(
-                "invalid_grant" if e.error == "invalid_code" else e.error,
-                e.error_description,
+                "invalid_grant" if gone else e.error, e.error_description
             )
         return finished.response
 
