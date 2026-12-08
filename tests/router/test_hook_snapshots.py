@@ -15,7 +15,7 @@ code; one that changes globals or calls storage directly is not sandboxed.
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from dataclasses import FrozenInstanceError, replace
 from typing import Any
 
@@ -66,7 +66,7 @@ def _run(call: Callable[[], Response]) -> Response | Exception:
 
 
 @contextlib.contextmanager
-def _attempt(*, deny: bool) -> Iterator[None]:
+def _attempt(*, deny: bool) -> Generator[None, None, None]:
     """Run a hook's change; with ``deny`` swallow its failure and deny instead,
     as a policy hook that tries a change and then rejects the operation would."""
     if not deny:

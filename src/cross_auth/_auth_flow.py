@@ -7,7 +7,7 @@ import secrets
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 from cross_web import HTTPRequest
 from pydantic import BaseModel, ValidationError
@@ -405,8 +405,6 @@ def start_token_flow(
             state=client_state,
         )
 
-    validated_code_challenge_method = cast(Literal["S256"], code_challenge_method)
-
     login_hint = request.query_params.get("login_hint")
 
     authorize_event = BeforeOAuthAuthorizeEvent(
@@ -438,7 +436,7 @@ def start_token_flow(
                 redirect_uri=redirect_uri,
                 state=client_state,
                 code_challenge=code_challenge,
-                code_challenge_method=validated_code_challenge_method,
+                code_challenge_method=code_challenge_method,
             ),
             login_hint=authorize_event.login_hint,
         ),
@@ -454,7 +452,7 @@ def start_token_flow(
             client_state=client_state,
             login_hint=authorize_event.login_hint,
             code_challenge=code_challenge,
-            code_challenge_method=validated_code_challenge_method,
+            code_challenge_method=code_challenge_method,
             state=attempt.data.state,
             authorization_url=attempt.authorization_url,
         ),

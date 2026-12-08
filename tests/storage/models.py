@@ -222,8 +222,9 @@ class LeanSocialAccount(SQLModelSocialAccount, table=True):
         return None
 
 
-class LeanAccountsStore(AccountsStore):
-    SocialAccountModel = LeanSocialAccount  # type: ignore[assignment]
+class LeanAccountsStore(SQLModelAccountsStorage[User, LeanSocialAccount]):
+    UserModel = User
+    SocialAccountModel = LeanSocialAccount
     excluded_social_account_fields = frozenset(
         {
             "access_token",
@@ -254,12 +255,21 @@ class PropertyScopeSocialAccount(SQLModelSocialAccount, table=True):
         return None
 
 
-class AliasedVerifiedUser(SQLModelUser, table=True):
-    """Cloud-style user with required profile data and renamed verification."""
+class UserProfileBase(SQLModel):
+    """Application fields shared with API schemas, including a required email."""
 
-    id: int | None = Field(default=None, primary_key=True)
     email: str = Field(index=True)
     full_name: str
+
+
+class AliasedVerifiedUser(UserProfileBase, SQLModelUser, table=True):
+    """Cloud-style user with required profile data and renamed verification.
+
+    ``email`` comes from another base listed before ``SQLModelUser``, so type
+    checkers compare the two inherited declarations.
+    """
+
+    id: int | None = Field(default=None, primary_key=True)
     is_verified: bool = False
 
     @property

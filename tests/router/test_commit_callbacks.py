@@ -9,7 +9,7 @@ blocks.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
@@ -54,7 +54,7 @@ class TransactionalAccountsStorage(MemoryAccountsStorage):
         self._scopes: list[list[CommitCallback]] = []
 
     @contextmanager
-    def atomic(self) -> Iterator[None]:
+    def atomic(self) -> Generator[None, None, None]:
         snapshot = deepcopy(self.data)
         self._scopes.append([])
         try:

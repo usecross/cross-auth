@@ -704,8 +704,8 @@ class CrossAuth:
 
     def before(
         self, event: HookEventName
-    ) -> Callable[[Callable[..., object]], Callable[..., object]]:
-        def decorator(handler: Callable[..., object]) -> Callable[..., object]:
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        def decorator(handler: Callable[..., Any]) -> Callable[..., Any]:
             self._context.hooks.register_before(event, handler)
             return handler
 
@@ -798,8 +798,8 @@ class CrossAuth:
 
     def after(
         self, event: HookEventName
-    ) -> Callable[[Callable[..., object]], Callable[..., object]]:
-        def decorator(handler: Callable[..., object]) -> Callable[..., object]:
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        def decorator(handler: Callable[..., Any]) -> Callable[..., Any]:
             self._context.hooks.register_after(event, handler)
             return handler
 

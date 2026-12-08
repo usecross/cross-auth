@@ -658,7 +658,7 @@ def test_user_model_requires_supported_base(engine):
         pass
 
     class BadStore(AccountsStore):
-        UserModel = NotAUser
+        UserModel = NotAUser  # ty: ignore[invalid-assignment]
 
     with pytest.raises(TypeError, match="must inherit from SQLModelUser"):
         BadStore(session_factory=lambda: Session(engine))
@@ -703,7 +703,8 @@ def test_missing_token_columns_raises_at_construction(engine):
     # SQLModel silently ignores unknown constructor kwargs, so a model missing
     # the token columns would silently drop OAuth tokens. This must fail at
     # startup.
-    class BadStore(AccountsStore):
+    class BadStore(SQLModelAccountsStorage[User, LeanSocialAccount]):
+        UserModel = User
         SocialAccountModel = LeanSocialAccount
 
     with pytest.raises(TypeError, match="access_token"):
@@ -723,7 +724,8 @@ def test_write_field_as_property_raises_at_construction(engine):
     # hasattr(model, "scope") is True, but SQLModel's constructor silently
     # drops it (it only accepts pydantic fields) — construction must fail
     # instead of quietly losing the OAuth scope on every write.
-    class BadStore(AccountsStore):
+    class BadStore(SQLModelAccountsStorage[User, PropertyScopeSocialAccount]):
+        UserModel = User
         SocialAccountModel = PropertyScopeSocialAccount
 
     with pytest.raises(TypeError, match="scope"):

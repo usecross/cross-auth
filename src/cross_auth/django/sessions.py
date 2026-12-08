@@ -137,7 +137,7 @@ class SessionStore(_DatabaseSessionStore):
         user_id = data.get(SESSION_KEY)
         login_method = data.get(LOGIN_METHOD_SESSION_KEY)
         # django-stubs leaves out the store's private methods.
-        key = self._get_or_create_session_key()  # ty: ignore[unresolved-attribute]
+        key = self._get_or_create_session_key()  # ty: ignore[missing-attribute]
         session = self.model(
             session_key=key,
             session_data=self.encode(data),
@@ -174,7 +174,7 @@ class SessionStore(_DatabaseSessionStore):
         if self.session_key is None:
             return self.create()
 
-        data = self._get_session(  # ty: ignore[unresolved-attribute]
+        data = self._get_session(  # ty: ignore[missing-attribute]
             no_load=must_create
         )
         session = self.create_model_instance(data)
@@ -210,7 +210,7 @@ class SessionStore(_DatabaseSessionStore):
         # Moving the stored row to the new key instead keeps a single row for
         # the session, with its public_id and created_at, and a session that
         # was revoked meanwhile stays revoked: there is no row left to move.
-        data = self._session  # ty: ignore[unresolved-attribute]
+        data = self._session  # ty: ignore[missing-attribute]
         key = self.session_key
         if key is None:
             # Nothing is stored under the cookie's key.
@@ -218,7 +218,7 @@ class SessionStore(_DatabaseSessionStore):
 
         while True:
             self._session_key = (
-                self._get_new_session_key()  # ty: ignore[unresolved-attribute]
+                self._get_new_session_key()  # ty: ignore[missing-attribute]
             )
             session = self.create_model_instance(data)
             using = self.alias
