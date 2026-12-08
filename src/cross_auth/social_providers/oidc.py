@@ -39,11 +39,11 @@ class OIDCProvider(OAuth2Provider):
         - extract_user_info_from_claims(): Custom claim-to-UserInfo mapping
     """
 
-    jwks_uri: ClassVar[str]
+    jwks_uri: str
     issuer: ClassVar[str | list[str]]
-    jwks_cache_key: ClassVar[str]
+    jwks_cache_key: str
 
-    user_info_endpoint: ClassVar[str | None] = None
+    user_info_endpoint: str | None = None
 
     _JWKS_REFETCH_COOLDOWN: ClassVar[int] = 60  # seconds
     _JWKS_TTL_FLOOR: ClassVar[int] = 300  # 5 minutes

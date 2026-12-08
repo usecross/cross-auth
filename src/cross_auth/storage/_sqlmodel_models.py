@@ -38,9 +38,10 @@ class SQLModelSession(SQLModel):
 class SQLModelUser(SQLModel):
     """User fields; subclasses supply ID and verification.
 
-    ``email_verified`` may be a column or a writable property. Social-account
-    access is provided by the storage adapter and does not require a user
-    relationship.
+    ``email_verified`` may be a column or a writable property. ``email`` is a
+    nullable column; a table may redeclare it as a required ``str``.
+    Social-account access is provided by the storage adapter and does not
+    require a user relationship.
     """
 
     if TYPE_CHECKING:
@@ -52,7 +53,10 @@ class SQLModelUser(SQLModel):
         @email_verified.setter
         def email_verified(self, value: bool) -> None: ...
 
-    email: str | None = Field(index=True)
+        email: Any
+    else:
+        email: str | None = Field(index=True)
+
     hashed_password: str | None = None
 
     @property
