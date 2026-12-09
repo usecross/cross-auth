@@ -36,6 +36,14 @@ export default function ConfirmIdentity({ site, error, has_password, urls }: Pro
               inputMode="numeric"
               autoComplete="one-time-code"
             />
+            <p>Or</p>
+            <Field
+              label="Recovery code"
+              name="recovery_code"
+              autoComplete="off"
+              autoCapitalize="none"
+              spellCheck={false}
+            />
             <Actions>
               <button className="primary" type="submit">
                 Confirm

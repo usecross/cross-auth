@@ -3,7 +3,7 @@ import type { Page } from "@playwright/test"
 import type { App } from "../support/app.js"
 import { expect, test } from "../support/fixtures.js"
 import { chooseGoogleAccount, type GoogleIdentity } from "../support/google.js"
-import { totp } from "../support/totp.js"
+import { totp, wrongCode } from "../support/totp.js"
 
 const WRONG_CODE = "That code is not correct"
 
@@ -49,7 +49,7 @@ test("a user turns on 2FA, signs in with codes and recovery codes, and turns it 
   await signInWithGoogle(app, page, user)
   await expectWaitingForCode(app, page, user)
 
-  await app.enterSignInCode(page, "000000")
+  await app.enterSignInCode(page, wrongCode(enrollment.secret))
   await expect(page.getByRole("alert")).toContainText(WRONG_CODE)
   // The code that confirmed enrollment is spent.
   await app.enterSignInCode(page, totp(enrollment.secret, enrollment.step))

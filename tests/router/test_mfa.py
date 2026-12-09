@@ -1582,10 +1582,8 @@ def _client_verify_page(
     return answer.json()["error"], answer.status_code
 
 
-@respx.mock
-@pytest.mark.parametrize(
-    ("finish", "error"),
-    [
+@pytest.fixture(
+    params=[
         (_verify_mfa, "invalid_challenge"),
         (_complete_mfa_login, "invalid_challenge"),
         # /token names it as it names an mfa_token revoked before the request.
@@ -1593,10 +1591,16 @@ def _client_verify_page(
         (_verify_page, "invalid_challenge"),
         (_client_verify_page, "invalid_challenge"),
     ],
+    ids=lambda finish: finish[0].__name__,
 )
+def revoked_finish(request: pytest.FixtureRequest) -> tuple[Finish, str]:
+    """Each way to finish a sign-in, and the error it answers a revoked one."""
+    return request.param
+
+
+@respx.mock
 def test_a_revocation_while_the_code_is_checked_leaves_no_credential(
-    finish: Finish,
-    error: str,
+    revoked_finish: tuple[Finish, str],
     auth: CrossAuth,
     enrolled: tuple[str, list[str]],
     accounts_storage: MemoryAccountsStorage,
@@ -1605,6 +1609,7 @@ def test_a_revocation_while_the_code_is_checked_leaves_no_credential(
 ) -> None:
     """The code passes, then the user's sessions are revoked before the sign-in
     stores its session or code: it must not keep either."""
+    finish, error = revoked_finish
     secret, _ = enrolled
     _link_identity(accounts_storage)
 
@@ -1616,6 +1621,47 @@ def test_a_revocation_while_the_code_is_checked_leaves_no_credential(
 
     with app_for(auth) as client:
         refused = finish(auth, client, secret, revoke_once_the_code_passes)
+
+    assert refused == (error, 400)
+    assert all(record.revoked_at for record in session_storage.records.values())
+    assert not [key for key in secondary_storage.data if key.startswith("oauth:code:")]
+
+
+@respx.mock
+def test_a_sign_in_that_stalls_past_a_revocations_marker_leaves_no_credential(
+    revoked_finish: tuple[Finish, str],
+    auth: CrossAuth,
+    enrolled: tuple[str, list[str]],
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    secondary_storage: Any,
+) -> None:
+    """A revocation's marker is kept a little over an hour. A sign-in still
+    finishing after that cannot tell whether one was written, so it is refused."""
+    finish, error = revoked_finish
+    secret, _ = enrolled
+    _link_identity(accounts_storage)
+
+    with time_machine.travel(datetime.now(tz=timezone.utc), tick=False) as clock:
+
+        def stall_once_the_code_passes() -> None:
+            @auth.after("mfa.verify")
+            def stall(event: Any) -> None:
+                if not event.success:
+                    return
+                auth.revoke_all_sessions(user_id="test")
+                # Expired by hand: the memory storage's TTLs follow a clock
+                # that time_machine does not move.
+                [marker] = [
+                    key
+                    for key in secondary_storage.data
+                    if key.startswith("mfa:revoked:")
+                ]
+                secondary_storage.delete(marker)
+                clock.shift(timedelta(hours=1, seconds=1))
+
+        with app_for(auth) as client:
+            refused = finish(auth, client, secret, stall_once_the_code_passes)
 
     assert refused == (error, 400)
     assert all(record.revoked_at for record in session_storage.records.values())

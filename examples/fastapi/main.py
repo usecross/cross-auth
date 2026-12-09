@@ -1051,9 +1051,15 @@ def confirm_identity(
     user: Annotated[UserProtocol, Depends(auth.require_current_user)],
     password: Annotated[str, Form()] = "",
     code: Annotated[str, Form()] = "",
+    recovery_code: Annotated[str, Form()] = "",
 ):
     try:
-        auth.reauthenticate(request, password=password or None, code=code or None)
+        auth.reauthenticate(
+            request,
+            password=password or None,
+            code=code or None,
+            recovery_code=recovery_code or None,
+        )
     except CrossAuthException as error:
         return _confirm_identity_page(
             inertia,

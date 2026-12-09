@@ -20,6 +20,7 @@ from asgiref.sync import async_to_sync
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.base_user import AbstractBaseUser
+from django.contrib.auth.signals import user_logged_in
 from django.core.exceptions import PermissionDenied
 from django.db import OperationalError, connection, connections, models, transaction
 from django.db.models import QuerySet
@@ -1214,13 +1215,18 @@ def _user_row_locked(user: AbstractBaseUser) -> Generator[None, None, None]:
 
 def _waits_for_the_user_lock(operation: Callable[[], object]) -> bool:
     """Whether ``operation`` blocks on the user's row lock (PostgreSQL)."""
+    from psycopg.errors import LockNotAvailable
+
     with transaction.atomic():
         with connection.cursor() as cursor:
             cursor.execute("SET LOCAL lock_timeout = '200ms'")
         try:
             with transaction.atomic():
                 operation()
-        except OperationalError:
+        except OperationalError as error:
+            # Any other failure, such as a statement timeout, is not a wait.
+            if not isinstance(error.__cause__, LockNotAvailable):
+                raise
             return True
     return False
 
@@ -1510,16 +1516,20 @@ def test_a_login_through_a_request_wrapper_waits_for_the_code(client: Client) ->
     assert whoami(client)["user_id"] == str(user.pk)
 
 
+@pytest.mark.parametrize("order", [("auth", "cross_auth"), ("cross_auth", "auth")])
 def test_last_login_waits_for_the_code_whichever_app_is_ready_first(
-    client: Client,
+    order: tuple[str, str], client: Client
 ) -> None:
     """With cross_auth.django listed first, Django connects its receiver later."""
     from django.apps import apps
 
     user = make_user()
     add_totp(user)
-    apps.get_app_config("auth").ready()
+    # As at startup: no receiver holds Django's dispatch_uid yet.
+    user_logged_in.disconnect(dispatch_uid="update_last_login")
     try:
+        for label in order:
+            apps.get_app_config(label).ready()
         password_login(client)
         user.refresh_from_db()
         assert user.last_login is None

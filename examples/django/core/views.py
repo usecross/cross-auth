@@ -428,6 +428,7 @@ def confirm_identity(request: HttpRequest) -> HttpResponse:
                 request,
                 password=request.POST.get("password") or None,
                 code=request.POST.get("code") or None,
+                recovery_code=request.POST.get("recovery_code") or None,
             )
         except CrossAuthException as exc:
             error = ERRORS.get(exc.error, exc.error_description)

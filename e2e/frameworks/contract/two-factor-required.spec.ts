@@ -3,7 +3,7 @@ import type { Page } from "@playwright/test"
 import type { App } from "../support/app.js"
 import { expect, test } from "../support/fixtures.js"
 import { chooseGoogleAccount, type GoogleIdentity } from "../support/google.js"
-import { totp } from "../support/totp.js"
+import { totp, wrongCode } from "../support/totp.js"
 
 // Both examples read REQUIRE_2FA=1 as a requires_mfa rule that asks every
 // sign-in for a second factor. A user without an authenticator is not
@@ -30,7 +30,7 @@ test("a new user sets 2FA up while signing in, and the next sign-in asks for a c
 
   // A wrong first code keeps the same key on the page.
   const key = (await page.getByTestId("totp-secret").textContent()) ?? ""
-  await page.getByLabel("Code from your authenticator app").fill("000000")
+  await page.getByLabel("Code from your authenticator app").fill(wrongCode(key.trim()))
   await page.getByRole("button", { name: "Turn on", exact: true }).click()
   await expect(page.getByRole("alert")).toContainText("That code is not correct")
   await expect(page.getByTestId("totp-secret")).toHaveText(key)

@@ -28,10 +28,11 @@ that renames a `"device"` login raises `ValueError`.
   an authenticator up with its challenge (`/mfa/totp/enroll` and
   `/mfa/totp/confirm`, or `start_totp_enrollment(challenge=...)` and
   `confirm_totp_enrollment(challenge=...)`), which signs the user out of their
-  other sessions, then finishes without a code. `get_pending_mfa()` tells a
-  verify page which step is next; Django's verify page does all of them. The
-  user needs a verified email unless `allow_unverified_email` is set, and the
-  password grant answers `mfa_enrollment_required`.
+  other sessions unless a `session.revoke` hook refuses, then finishes without a
+  code. `get_pending_mfa()` tells a verify page which step is next; Django's
+  verify page does all of them. The user needs a verified email unless
+  `allow_unverified_email` is set, and the password grant answers
+  `mfa_enrollment_required`.
 - `challenge_ttl` is at most 3600 seconds, `reauthentication_max_age` at most
   86400 and `lockout_seconds` at most 30 days; a larger value raises
   `ValueError`. So do an `issuer` with a `:` and, with providers, a missing

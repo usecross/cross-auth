@@ -103,8 +103,10 @@ next used; a user with two moves them one at a time. Drop the old key only once
 every process has the new key first and every authenticator has been used since:
 a secret that no key decrypts stops working. Its user's correct codes then
 answer `invalid_code` (their recovery codes still work), and each attempt logs a
-warning on the `cross_auth._mfa` logger with the factor's and the user's ID.
-Your own `encrypt` and `decrypt` rotate keys themselves.
+warning on the `cross_auth._mfa` logger with the factor's and the user's ID. A
+setup started under the old key needs it too: confirmed after the key is gone,
+it answers `enrollment_not_found` and the user starts again. A setup lasts 10
+minutes. Your own `encrypt` and `decrypt` rotate keys themselves.
 
 ### Which sign-ins are challenged
 
@@ -325,12 +327,15 @@ It does so also when the user has no other session, so call
 `invalid_challenge`, as an expired one does (`invalid_grant` from `/token`), and
 must start again; its code is not checked. A revocation that lands while a code
 is being checked ends that sign-in too: the session or authorization code it
-just stored is revoked, and it gets the same error. The exception is what a
-[custom `token_issuer`](/docs/oauth#custom-token-issuers) stored for that
-sign-in, which Cross-Auth does not track: the client still gets the error and no
-token, but a session the issuer created with `issue_session_token()` stays until
-it expires or is revoked. Revoking one session (`revoke_session()`,
-`DELETE /sessions/{session_id}`) leaves waiting sign-ins alone.
+just stored is revoked, and it gets the same error. So does a sign-in that is
+still finishing an hour after it started, the longest a challenge may live:
+Cross-Auth keeps the record of a revocation only a minute longer than that. The
+exception is what a [custom `token_issuer`](/docs/oauth#custom-token-issuers)
+stored for that sign-in, which Cross-Auth does not track: the client still gets
+the error and no token, but a session the issuer created with
+`issue_session_token()` stays until it expires or is revoked. Revoking one
+session (`revoke_session()`, `DELETE /sessions/{session_id}`) leaves waiting
+sign-ins alone.
 
 ## Hooks
 

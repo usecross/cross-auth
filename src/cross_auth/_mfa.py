@@ -664,8 +664,13 @@ class MFA:
         """Whether the user's sessions were revoked since ``challenge`` started.
 
         Checked again once a sign-in's credential is stored, so a revocation
-        that ran while the code was checked still ends it.
+        that ran while the code was checked still ends it. A sign-in still
+        finishing after the longest a challenge may live counts as revoked.
         """
+        # A marker outlives that hour by a minute. Past it, one written since
+        # the challenge started may be gone, so finding none says nothing.
+        if _now() > challenge.started_at + timedelta(seconds=MAX_CHALLENGE_TTL):
+            return True
         # No marker means no revocation since any live challenge started: the
         # last one has expired, and with it every challenge older than it.
         marker = self._revoked_marker(challenge.user_id)
