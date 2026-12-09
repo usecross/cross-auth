@@ -88,9 +88,9 @@ frameworks/
   trace.
 - On a pull request, CI runs the specs it changes a second time on video: the
   files it touches under `e2e/` and the specs that import them
-  (`--only-changed`). The job summary lists them and links to the `e2e-videos`
-  artifact, Playwright's report of that pass, which is kept for two days. That
-  pass does not fail the job.
+  (`--only-changed`). The job summary lists them and links to `e2e-videos.html`,
+  one page with every video that `video-page.ts` builds. It is uploaded as it
+  is, not zipped, and kept for two days. That pass does not fail the job.
 - Emulator users are seeded before each scenario starts; every Google identity
   is declared in `support/google.ts`. The fixture seeds the actual scenario's
   `testInfo.repeatEachIndex`; unlike global setup or worker project config, this

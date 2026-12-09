@@ -154,26 +154,32 @@ jobs:
         run: >-
           bunx playwright test -c playwright.frameworks.config.ts
           --only-changed='HEAD^1' --pass-with-no-tests
-          --output test-results/frameworks-videos --reporter list,html,json
+          --output test-results/frameworks-videos --reporter list,json
         env:
           E2E_VIDEO: "1"
-          PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report/frameworks-videos
-          PLAYWRIGHT_HTML_OPEN: never
           PLAYWRIGHT_JSON_OUTPUT_FILE: test-results/frameworks-videos.json
 
-      # Playwright's report of that pass, which plays each test's video.
-      - name: Upload the videos
-        id: videos
-        if: ${{ !cancelled() && hashFiles('e2e/playwright-report/frameworks-videos/data/*.webm') != '' }}
+      # One page that plays them all. It writes none when nothing was recorded.
+      - name: Put the videos on one page
+        if: ${{ !cancelled() && hashFiles('e2e/test-results/frameworks-videos.json') != '' }}
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        working-directory: e2e
+        run: bun video-page.ts test-results/frameworks-videos.json test-results/e2e-videos.html
+
+      # As it is, not zipped, so the link in the job summary opens the page in
+      # the browser. The artifact takes the file's name.
+      - name: Upload the page
+        id: videos
+        if: ${{ !cancelled() && hashFiles('e2e/test-results/e2e-videos.html') != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
         with:
-          name: e2e-videos
-          path: e2e/playwright-report/frameworks-videos
+          path: e2e/test-results/e2e-videos.html
+          archive: false
           retention-days: 2
 
       - name: List the videos in the job summary
-        if: ${{ !cancelled() && hashFiles('e2e/playwright-report/frameworks-videos/data/*.webm') != '' }}
+        if: ${{ !cancelled() && hashFiles('e2e/test-results/e2e-videos.html') != '' }}
         continue-on-error: true
         working-directory: e2e
         env:
@@ -187,8 +193,8 @@ jobs:
             | sort_by(.name, .app)
             | "### Videos of the e2e specs this pull request changes",
               "",
-              (if $url == "" then "The report with the videos was not uploaded."
-               else "[Download the report](\($url)), unzip it and open `index.html`. It is kept for 2 days." end),
+              (if $url == "" then "The page with the videos was not uploaded."
+               else "[Watch them on one page](\($url)), which is kept for 2 days." end),
               "",
               "| Test | App | Result | Time |",
               "| --- | --- | --- | --- |",
