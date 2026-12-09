@@ -85,6 +85,10 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          # A pull request's merge commit and its parents: the video pass
+          # compares against the first one, the base branch.
+          fetch-depth: 2
 
       - uses: actions/setup-python@v5
         with:
@@ -138,3 +142,55 @@ jobs:
             e2e/playwright-report/frameworks
             e2e/test-results/frameworks
           if-no-files-found: ignore
+
+      # A second pass, on video, over the specs this pull request changes: the
+      # files it touches under e2e/ and the specs that import them. Changes to
+      # the apps or the library select nothing. It never fails the job; the
+      # job summary shows each result.
+      - name: Record the changed specs on video
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        working-directory: e2e
+        run: >-
+          bunx playwright test -c playwright.frameworks.config.ts
+          --only-changed='HEAD^1' --pass-with-no-tests
+          --output test-results/frameworks-videos --reporter list,html,json
+        env:
+          E2E_VIDEO: "1"
+          PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report/frameworks-videos
+          PLAYWRIGHT_HTML_OPEN: never
+          PLAYWRIGHT_JSON_OUTPUT_FILE: test-results/frameworks-videos.json
+
+      # Playwright's report of that pass, which plays each test's video.
+      - name: Upload the videos
+        id: videos
+        if: ${{ !cancelled() && hashFiles('e2e/playwright-report/frameworks-videos/data/*.webm') != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-videos
+          path: e2e/playwright-report/frameworks-videos
+          retention-days: 2
+
+      - name: List the videos in the job summary
+        if: ${{ !cancelled() && hashFiles('e2e/playwright-report/frameworks-videos/data/*.webm') != '' }}
+        continue-on-error: true
+        working-directory: e2e
+        env:
+          REPORT_URL: ${{ steps.videos.outputs.artifact-url }}
+        run: |
+          jq -r --arg url "$REPORT_URL" '
+            [.. | objects | select(has("specs")) | .specs[] | . as $spec | .tests[]
+              | {name: "\($spec.file) › \($spec.title)", app: .projectName,
+                 result: (.results[-1].status + (if .status == "flaky" then " after a retry" else "" end)),
+                 seconds: ((.results[-1].duration / 100 | round) / 10)}]
+            | sort_by(.name, .app)
+            | "### Videos of the e2e specs this pull request changes",
+              "",
+              (if $url == "" then "The report with the videos was not uploaded."
+               else "[Download the report](\($url)), unzip it and open `index.html`. It is kept for 2 days." end),
+              "",
+              "| Test | App | Result | Time |",
+              "| --- | --- | --- | --- |",
+              (.[] | "| \(.name | gsub("\\|"; "\\|")) | \(.app) | \(.result) | \(.seconds) s |")
+          ' test-results/frameworks-videos.json >> "$GITHUB_STEP_SUMMARY"
