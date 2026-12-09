@@ -82,6 +82,9 @@ jobs:
     # Keep the browser runner on a supported Playwright distribution.
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      # How long the page with the changed specs' videos is kept.
+      VIDEO_RETENTION_DAYS: 2
 
     steps:
       - uses: actions/checkout@v4
@@ -176,7 +179,7 @@ jobs:
         with:
           path: e2e/test-results/e2e-videos.html
           archive: false
-          retention-days: 2
+          retention-days: ${{ env.VIDEO_RETENTION_DAYS }}
 
       - name: List the videos in the job summary
         if: ${{ !cancelled() && hashFiles('e2e/test-results/e2e-videos.html') != '' }}
@@ -184,8 +187,10 @@ jobs:
         working-directory: e2e
         env:
           REPORT_URL: ${{ steps.videos.outputs.artifact-url }}
+        # The page was uploaded a moment ago, so it expires that many days from
+        # now. The table goes to the log as well.
         run: |
-          jq -r --arg url "$REPORT_URL" '
+          jq -r --arg url "$REPORT_URL" --argjson days "$VIDEO_RETENTION_DAYS" '
             [.. | objects | select(has("specs")) | .specs[] | . as $spec | .tests[]
               | {name: "\($spec.file) › \($spec.title)", app: .projectName,
                  result: (.results[-1].status + (if .status == "flaky" then " after a retry" else "" end)),
@@ -194,9 +199,9 @@ jobs:
             | "### Videos of the e2e specs this pull request changes",
               "",
               (if $url == "" then "The page with the videos was not uploaded."
-               else "[Watch them on one page](\($url)), which is kept for 2 days." end),
+               else "[Watch them on one page](\($url)), which expires at \(now + $days * 86400 | strftime("%Y-%m-%d %H:%M UTC"))." end),
               "",
               "| Test | App | Result | Time |",
               "| --- | --- | --- | --- |",
               (.[] | "| \(.name | gsub("\\|"; "\\|")) | \(.app) | \(.result) | \(.seconds) s |")
-          ' test-results/frameworks-videos.json >> "$GITHUB_STEP_SUMMARY"
+          ' test-results/frameworks-videos.json | tee -a "$GITHUB_STEP_SUMMARY"
