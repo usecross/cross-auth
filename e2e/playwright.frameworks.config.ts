@@ -22,7 +22,11 @@ export default defineConfig<object, { framework: FrameworkName }>({
         ],
       ]
     : "list",
-  use: { trace: "retain-on-failure" },
+  // CI sets E2E_VIDEO for its second pass over the specs a pull request changes.
+  use: {
+    trace: "retain-on-failure",
+    video: process.env.E2E_VIDEO ? "on" : "off",
+  },
   projects: (Object.keys(frameworks) as FrameworkName[]).map((name) => ({
     name,
     testMatch: ["contract/**/*.spec.ts", `${name}/**/*.spec.ts`],

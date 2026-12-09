@@ -20,6 +20,9 @@ interface WorkerFixtures {
 }
 
 interface TestFixtures {
+  // Extra environment for the scenario's app process, such as the examples'
+  // REQUIRE_2FA=1. Set it with test.use() in a spec.
+  serverEnv: Record<string, string>
   server: App & { logFile: string }
   app: App
   // A Google account reserved for one scenario.
@@ -31,9 +34,11 @@ const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost"])
 export const test = base.extend<TestFixtures, WorkerFixtures>({
   framework: ["django", { option: true, scope: "worker" }],
 
+  serverEnv: [{}, { option: true }],
+
   // A fresh app, database and provider for every scenario, retry and repeat.
   server: [
-    async ({ framework }, use, testInfo) => {
+    async ({ framework, serverEnv }, use, testInfo) => {
       const logDir = join(testInfo.outputDir, "servers")
       mkdirSync(logDir, { recursive: true })
       const logFile = join(
@@ -60,6 +65,7 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
           port,
           dataDir,
           logFile,
+          env: serverEnv,
         })
         stop = stopServer
         await use({ ...app, logFile })

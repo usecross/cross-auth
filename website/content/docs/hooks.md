@@ -192,11 +192,13 @@ linking an account, and refreshing a sliding session are not logins either.
 return an updated event to change `login_method`, `max_age`, `metadata`, or the
 cookie login `response`. It cannot change who logs in: returning a different
 `user_id` (or `credential`, or adding/removing `response`) raises `ValueError`
-and nothing is issued. When a `token_issuer` mints the credential, Cross-Auth
-creates no session: `max_age` and `metadata` are `None`, and setting either
-raises `ValueError` because Cross-Auth cannot apply them. Your issuer decides
-its token's lifetime and claims; the hooks can still deny the login before the
-issuer is called.
+and nothing is issued. So does renaming a `"device"` login when
+[two-factor authentication](/docs/two-factor#which-sign-ins-are-challenged) is
+on, which treats that label specially. When a `token_issuer` mints the
+credential, Cross-Auth creates no session: `max_age` and `metadata` are `None`,
+and setting either raises `ValueError` because Cross-Auth cannot apply them.
+Your issuer decides its token's lifetime and claims; the hooks can still deny
+the login before the issuer is called.
 
 `login_method` says how the user signed in: the provider id for a browser OAuth
 sign-in, an authorization code or `sign_in_with_id_token`, `"password"` for the
@@ -543,6 +545,13 @@ async def provision_new_oauth_user(event: AfterOAuthCallbackEvent) -> None:
 For browser session callbacks, `event.authorization_code`, `event.redirect_uri`,
 and `event.client_state` are `None`. Those fields are populated for OAuth
 authorization-code client flows.
+
+With [two-factor authentication](/docs/two-factor), the after hook runs when the
+provider's part is done, which is before a sign-in that needs a code gets it.
+For a client flow those three fields are then `None` too: the authorization code
+is created only once the code checks out, and the hook does not run again. Use
+`token.authorization_code` to see the code being exchanged, and `mfa.verify` or
+the `login` hooks' `mfa_method` for the second factor.
 
 ### `oauth.link`
 

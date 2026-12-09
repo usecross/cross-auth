@@ -20,7 +20,7 @@ const python = [
 ]
 
 export const django: Framework = {
-  async start({ port, dataDir, logFile }) {
+  async start({ port, dataDir, logFile, env = {} }) {
     const baseURL = `http://127.0.0.1:${port}`
     const command = (...args: string[]) => ({
       args: [...python, ...args],
@@ -37,6 +37,7 @@ export const django: Framework = {
         GOOGLE_CLIENT_SECRET,
         // core/signals.py refuses Google accounts outside this domain.
         ALLOWED_EMAIL_DOMAIN: "e2e.test",
+        ...env,
       },
     })
     const state = (...args: string[]) =>
@@ -56,6 +57,7 @@ export const django: Framework = {
         routes: {
           signIn: "/accounts/login/?next=/profile/",
           profile: "/profile/",
+          twoFactor: "/settings/2fa/",
         },
         googleSignIn: { role: "button", name: "Sign in with Google" },
         password: { identifierLabel: "Username", submitName: "Sign in" },
