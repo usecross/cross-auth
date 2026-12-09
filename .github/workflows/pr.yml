@@ -1,7 +1,11 @@
 name: AutoPub PR Workflow
 
+# pull_request, not pull_request_target: GitHub blocks that event on public
+# repositories unless an Actions policy allows it. A pull request from a fork
+# gets a read-only token here, so autopub still checks its RELEASE.md but
+# cannot post the preview comment.
 on:
-  pull_request_target:
+  pull_request:
     branches: [main]
 
 permissions:
@@ -14,9 +18,9 @@ jobs:
       has_release: ${{ steps.check.outputs.has_release }}
 
     steps:
+      # Checks out the pull request's merge commit, pull_request's default.
       - uses: actions/checkout@v4
         with:
-          ref: "refs/pull/${{ github.event.number }}/merge"
           sparse-checkout: |
             RELEASE.md
             pyproject.toml
