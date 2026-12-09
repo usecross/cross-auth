@@ -9,7 +9,6 @@ Django views pass one built on Django sessions.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import secrets
@@ -45,6 +44,8 @@ from ._mfa import (
     ReauthenticationRequired,
     TotpConfirmation,
     TotpEnrollment,
+    _digest,
+    _invalid_challenge,
 )
 from ._session import SessionMetadata, make_session_cookie, request_metadata
 from ._storage import SessionRecord, User
@@ -179,10 +180,6 @@ def require_mfa(context: Context) -> MFA:
     return context.mfa
 
 
-def _digest(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
-
-
 def _aware(value: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
 
@@ -203,10 +200,7 @@ def authenticated_at(context: Context, current: MFASession) -> datetime | None:
         _REAUTH_KEY.format(digest=_digest(current.session_id))
     )
     if raw is not None:
-        try:
-            times.append(_aware(datetime.fromisoformat(raw)))
-        except ValueError:
-            pass
+        times.append(datetime.fromisoformat(raw))
     return max(times, default=None)
 
 
@@ -751,12 +745,6 @@ def _complete(
     return Finished(response)
 
 
-def _invalid_challenge() -> CrossAuthException:
-    return CrossAuthException(
-        "invalid_challenge", "This sign-in has expired; sign in again"
-    )
-
-
 # Route handlers --------------------------------------------------------------
 
 
@@ -958,7 +946,6 @@ def verify_handler(
     A sign-in that set up its authenticator takes no code.
     """
     mfa = require_mfa(context)
-    fields: dict[str, Any] = {}
     try:
         fields = read_fields(request)
         token = _optional_str(fields, "challenge") or request.cookies.get(
@@ -975,9 +962,6 @@ def verify_handler(
             recovery_code=_optional_str(fields, "recovery_code"),
             login=login,
         ).response
-    except MFARequired as error:
-        # Only when a hook changed what the sign-in needs; never expected.
-        return error_response(error)
     except CrossAuthException as error:
         if not _wants_json(request) and mfa.verify_url is not None:
             redirect = Response.redirect(

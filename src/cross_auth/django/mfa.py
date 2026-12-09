@@ -172,11 +172,6 @@ def _mfa_context(request: HttpRequest, bridge: _Hooks | None = None) -> Context:
     return _context(request, bridge or _Hooks(), check_atomic=False)
 
 
-def _mfa(context: Context) -> MFA:
-    assert context.mfa is not None
-    return context.mfa
-
-
 def _revoke_challenges(request: HttpRequest, user_id: str) -> None:
     """End the user's logins that are waiting for their second factor.
 
@@ -185,7 +180,7 @@ def _revoke_challenges(request: HttpRequest, user_id: str) -> None:
     """
     if get_settings().mfa is None:
         return
-    _mfa(_mfa_context(request)).revoke_challenges(user_id)
+    flow.require_mfa(_mfa_context(request)).revoke_challenges(user_id)
 
 
 # The login guard -------------------------------------------------------------
@@ -256,7 +251,7 @@ def _guard(
     _pending.pop(session, None)
     if get_settings().mfa is None or mfa_checked.get():
         return
-    mfa = _mfa(_mfa_context(request))
+    mfa = flow.require_mfa(_mfa_context(request))
     was_signed_in = _already_signed_in(request, session, user)
     try:
         mfa.check_sign_in(str(user.pk), None)
@@ -511,7 +506,7 @@ def _enrolling_challenge(request: HttpRequest) -> str | None:
     context = _mfa_context(request)
     return flow.enrolling_challenge(
         context,
-        request.COOKIES.get(_mfa(context).challenge_cookie),
+        request.COOKIES.get(flow.require_mfa(context).challenge_cookie),
         DjangoMFASessions(request).current(_http(request), context),
     )
 
@@ -684,7 +679,7 @@ def reauthentication_required(
             context, current = _current(request)
         except CrossAuthException:
             return redirect_to_login(request.get_full_path())
-        mfa = _mfa(context)
+        mfa = flow.require_mfa(context)
         max_age = timedelta(seconds=mfa.config["reauthentication_max_age"])
         authenticated = flow.authenticated_at(context, current)
         if (
@@ -751,7 +746,7 @@ def get_pending_mfa(request: HttpRequest) -> PendingMFA | None:
     sign-in was abandoned.
     """
     context = _mfa_context(request)
-    token = request.COOKIES.get(_mfa(context).challenge_cookie)
+    token = request.COOKIES.get(flow.require_mfa(context).challenge_cookie)
     pending = flow.get_pending_mfa(context, token)
     if pending is not None and pending.enrollment_required:
         current = DjangoMFASessions(request).current(_http(request), context)
@@ -782,7 +777,7 @@ def _verify_page(
     ``recovery_codes`` that confirming it returned.
     """
     context = _mfa_context(request)
-    token = request.COOKIES.get(_mfa(context).challenge_cookie)
+    token = request.COOKIES.get(flow.require_mfa(context).challenge_cookie)
     # None too for a sign-in abandoned before a user signed in here.
     pending = get_pending_mfa(request)
     if pending is None and error is None:
@@ -874,9 +869,7 @@ def _ensure_unrevoked(request: HttpRequest, mfa: MFA, challenge: Challenge) -> N
     if mfa.revoked(challenge):
         request.session.flush()
         request.user = AnonymousUser()
-        raise CrossAuthException(
-            "invalid_challenge", "This sign-in has expired; sign in again"
-        )
+        raise flow._invalid_challenge()
 
 
 def _restore(request: HttpRequest, finished: flow.Finished) -> AbstractBaseUser:
@@ -899,9 +892,7 @@ def _restore(request: HttpRequest, finished: flow.Finished) -> AbstractBaseUser:
         or not constant_time_compare(stored_hash, native.get_session_auth_hash())
     ):
         # Their password changed meanwhile, or they may no longer sign in.
-        raise CrossAuthException(
-            "invalid_challenge", "This sign-in has expired; sign in again"
-        )
+        raise flow._invalid_challenge()
     session = request.session
     user_key = native._meta.pk.value_to_string(native)
     signed_in_as = session.get(SESSION_KEY)
@@ -953,7 +944,7 @@ def _posted_next(request: HttpRequest, fields: Mapping[str, Any]) -> str | None:
 def _verify_post(request: HttpRequest) -> HttpResponse:
     bridge = _LoginSignals(request)
     context = _mfa_context(request, bridge)
-    mfa = _mfa(context)
+    mfa = flow.require_mfa(context)
     http = _http(request)
     # The form or JSON body: both may carry next.
     fields: dict[str, Any] = {}
@@ -962,18 +953,14 @@ def _verify_post(request: HttpRequest) -> HttpResponse:
         fields = flow.read_fields(http)
         token = fields.get("challenge") or request.COOKIES.get(mfa.challenge_cookie)
         if not isinstance(token, str) or not token:
-            raise CrossAuthException(
-                "invalid_challenge", "This sign-in has expired; sign in again"
-            )
+            raise flow._invalid_challenge()
         code = fields.get("code") or None
         recovery_code = fields.get("recovery_code") or None
         enrollment_id = fields.get("enrollment_id")
         if isinstance(enrollment_id, str) and enrollment_id:
             if not fields.get("challenge") and get_pending_mfa(request) is None:
                 # The cookie's sign-in was abandoned: a user signed in since.
-                raise CrossAuthException(
-                    "invalid_challenge", "This sign-in has expired; sign in again"
-                )
+                raise flow._invalid_challenge()
             return _confirm_setup(request, context, token, enrollment_id, code)
         finished = flow.finish_challenge(
             http,

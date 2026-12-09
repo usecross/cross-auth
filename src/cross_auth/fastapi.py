@@ -1058,12 +1058,6 @@ class CrossAuth:
         authenticator (``confirm_totp_enrollment(challenge=...)``) takes
         neither.
         """
-        mfa = require_mfa(self._context)
-        pending = mfa.load_challenge(challenge)
-        if pending is None or pending.kind not in ("cookie", "browser"):
-            raise CrossAuthException(
-                "invalid_challenge", "This sign-in has expired; sign in again"
-            )
         finished = finish_challenge(
             make_http_request(AsyncHTTPRequest.from_fastapi(request)),
             self._context,
@@ -1088,12 +1082,6 @@ class CrossAuth:
 
         A sign-in that set up its authenticator takes no code.
         """
-        mfa = require_mfa(self._context)
-        pending = mfa.load_challenge(challenge)
-        if pending is None or pending.kind != "bearer":
-            raise CrossAuthException(
-                "invalid_challenge", "This sign-in has expired; sign in again"
-            )
         finished = finish_challenge(
             HTTPRequest.from_form_data({}),
             self._context,

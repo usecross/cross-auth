@@ -395,7 +395,6 @@ def _mfa_settings(value: Mapping[Any, object]) -> MFASettings:
         for key in value
         if key not in _MFA_PATH_KEYS and key != "verify_url"
     }
-    config.setdefault("issuer", "")
     custom = "encrypt" in functions
     if custom:
         config["encrypt"] = functions["encrypt"]

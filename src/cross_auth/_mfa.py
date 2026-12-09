@@ -707,7 +707,6 @@ class MFA:
         try:
             if challenge.enrollment:
                 raise _enrollment_required()
-            _require_one_code(code, recovery_code)
             checked = self._check(
                 challenge.user_id, code=code, recovery_code=recovery_code
             )
@@ -744,19 +743,6 @@ class MFA:
         if remaining > 0:
             self.secondary_storage.set(key, challenge.model_dump_json(), ttl=remaining)
 
-    def check_code(
-        self,
-        user_id: Any,
-        *,
-        code: str | None,
-        recovery_code: str | None,
-        purpose: MFAVerifyPurpose,
-    ) -> str:
-        """Check a TOTP code or a recovery code; return ``"totp"`` or
-        ``"recovery_code"``. Wrong codes count toward the account's lockout."""
-        checked = self._check(user_id, code=code, recovery_code=recovery_code)
-        return self._report(str(user_id), purpose, checked)
-
     def _report(
         self, user_id: str, purpose: MFAVerifyPurpose, checked: _Checked
     ) -> str:
@@ -782,7 +768,7 @@ class MFA:
     def _check(
         self, user_id: Any, *, code: str | None, recovery_code: str | None
     ) -> _Checked:
-        """``check_code`` without its hook: what the stores made of the code."""
+        """What the stores made of the code; the caller runs the hook."""
         _require_one_code(code, recovery_code)
         user_key = str(user_id)
         now = _now()
@@ -930,12 +916,8 @@ class MFA:
                     "invalid_password", "The password is not correct"
                 )
         else:
-            self.check_code(
-                user.id,
-                code=code,
-                recovery_code=recovery_code,
-                purpose="reauthenticate",
-            )
+            checked = self._check(user.id, code=code, recovery_code=recovery_code)
+            self._report(str(user.id), "reauthenticate", checked)
         return _now() + timedelta(seconds=self.config["reauthentication_max_age"])
 
     # Turning 2FA on and off -----------------------------------------------

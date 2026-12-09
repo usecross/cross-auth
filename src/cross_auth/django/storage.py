@@ -1108,19 +1108,10 @@ class DjangoMFAStorage:
             # the codes holds the user lock while it deletes this row.
             if not self._lock_user(user_id):
                 return False
-            # One code at a time: two requests with the same code both match
-            # the row, but only the first UPDATE still finds it unused.
-            code = (
+            # One code at a time: only the first UPDATE finds it unused.
+            return (
                 self._codes(user_id)
                 .filter(code_hash=code_hash, used_at__isnull=True)
-                .values_list("pk", flat=True)
-                .first()
-            )
-            if code is None:
-                return False
-            return (
-                RecoveryCode.objects.using(self.alias)
-                .filter(pk=code, used_at__isnull=True)
                 .update(used_at=used_at)
                 > 0
             )
