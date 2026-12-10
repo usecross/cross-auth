@@ -406,6 +406,90 @@ User codes are eight consonants, `XXXX-XXXX`. Cross-Auth ignores case and
 everything but letters and digits in what the user types, so `bcdf ghjk` finds
 `BCDF-GHJK`.
 
+#### Serve the device's endpoints yourself
+
+New clients should call `POST /device/code` and `/token`. When released clients
+already call paths of your own, with bodies of your own, serve those endpoints
+yourself and call the same operations as methods. Cross-Auth still keeps the
+state, runs the checks and the hooks, and creates the session:
+
+```python
+from fastapi import Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+
+from cross_auth.exceptions import CrossAuthException, DeviceCodeError
+
+
+class Poll(BaseModel):
+    code: str
+
+
+@app.post("/cli/login")
+def start_cli_login(request: Request):
+    started = auth.start_device_authorization(request, client_id="example-cli")
+    return {
+        "code": started.device_code,
+        "user_code": started.user_code,
+        "url": started.verification_uri_complete,
+        "wait": started.interval,
+    }
+
+
+@app.post("/cli/login/token")
+def poll_cli_login(request: Request, body: Poll):
+    try:
+        token = auth.redeem_device_code(
+            request, client_id="example-cli", device_code=body.code
+        )
+    except DeviceCodeError as error:
+        # The grant's own answer, such as authorization_pending.
+        return JSONResponse({"status": error.error}, status_code=400)
+    except CrossAuthException as error:
+        # A refusal that ends the request: user_can_authenticate or a hook.
+        return JSONResponse({"status": error.error}, status_code=error.status_code)
+    return {"token": token.access_token}
+```
+
+- **`start_device_authorization(request, client_id=..., scope=None)`** does what
+  `POST /device/code` does and returns a `DeviceAuthorizationResponse` with the
+  fields of that route's answer. `request` is the device's request: its address
+  and user agent are stored for the approval page, and the `device.code` hooks
+  get it, without the body or form, which your endpoint has read. It raises
+  `CrossAuthException` and stores nothing for a client `get_client` does not
+  return (`invalid_client`), an empty `client_id` (`invalid_request`), or a
+  `device.code` before hook that raises.
+- **`redeem_device_code(request, client_id=..., device_code=...)`** does what
+  `/token` does for the grant and returns a `TokenResponse`: read its
+  `access_token` and `expires_in`. The session it creates stores the address and
+  user agent of `request`. Until the poll that gets the token, it raises
+  `DeviceCodeError` with the `error` and `error_description` of the table above.
+  A refusal that is not the grant's own is raised as the `CrossAuthException` it
+  is and ends the request: one from `user_can_authenticate`, from a
+  `token.device_code` or `login` before hook, or `mfa_required` when your
+  `requires_mfa` challenges device logins. `/token` answers each of these with
+  its `error` and `error_description`, at status 400. The exception also has the
+  `status_code` it was raised with.
+
+  What a `token.device_code` after hook raises propagates from the method, as it
+  does from `/token`. The token is issued by then, so it is a failure and not a
+  refusal. An `except CrossAuthException` catches it with the refusals: raise
+  another type from that hook if your endpoint has to tell them apart.
+
+The methods and the routes work on the same requests, and what the grant
+guarantees below holds for both. A request started at one can be redeemed at the
+other, and the approval page is the same, so clients can move to the routes one
+release at a time.
+
+A client that predates `slow_down` can be sent `authorization_pending` for it,
+but it then keeps its pace, and the interval still grew: every poll that comes
+too soon adds five seconds, so that client is slowed down at each poll and never
+gets its token. Set `DeviceGrant(interval=...)` below the pace of such clients,
+so that their polls never come too soon.
+
+Protect these endpoints as you would the routes: see
+[Security Integration](/docs/security).
+
 #### The approval page
 
 The page belongs to your application: a SPA calls the routes above with the
@@ -476,7 +560,8 @@ expires.
 The routes resolve the user from the request's session, as the
 [session routes](/docs/session-authentication#list-and-revoke-sessions) do, so
 they exist only with `session_storage`. Without it, `/device/code` and the grant
-still work; approve through the methods and issue tokens with a `token_issuer`.
+still work, as do `start_device_authorization` and `redeem_device_code`; approve
+through the methods and issue tokens with a `token_issuer`.
 
 #### What the grant guarantees
 

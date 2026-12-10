@@ -38,7 +38,7 @@ from cross_auth import (
     TokenIssueRequest,
     _totp,
 )
-from cross_auth.exceptions import CrossAuthException, MFARequired
+from cross_auth.exceptions import CrossAuthException, DeviceCodeError, MFARequired
 from cross_auth.fastapi import CrossAuth
 from cross_auth.hooks import BeforeLoginEvent
 from cross_auth.storage.sqlmodel import (
@@ -1367,6 +1367,47 @@ def test_a_rule_that_challenges_device_logins_refuses_the_device_grant(
     assert response.json()["error"] == "mfa_required"
     assert "mfa_token" not in response.json()
     assert len(session_storage.records) == sessions
+
+
+def test_a_rule_that_challenges_device_logins_refuses_the_redeem_method(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+    enrolled: tuple[str, list[str]],
+) -> None:
+    """As at ``/token``: the request ends, with no challenge to finish."""
+    strict = make_auth(
+        engine,
+        secondary_storage,
+        accounts_storage,
+        session_storage,
+        fake_provider,
+        oauth_server=DEVICE_OAUTH_SERVER,
+        requires_mfa=lambda user, login_method: True,
+    )
+    sessions = len(session_storage.records)
+    request = Request({"type": "http", "method": "POST", "path": "/", "headers": []})
+    started = strict.start_device_authorization(request, client_id="app-client")
+    assert strict.approve_device_authorization(
+        started.user_code, user_id="test", session_id=None
+    )
+
+    with pytest.raises(CrossAuthException) as refused:
+        strict.redeem_device_code(
+            request, client_id="app-client", device_code=started.device_code
+        )
+
+    # The error an application answers with, not core's signal to store a
+    # challenge, and not an MFARequired, whose challenge could be finished.
+    assert type(refused.value) is CrossAuthException
+    assert (refused.value.error, refused.value.status_code) == ("mfa_required", 401)
+    assert len(session_storage.records) == sessions
+    with pytest.raises(DeviceCodeError, match="expired_token"):
+        strict.redeem_device_code(
+            request, client_id="app-client", device_code=started.device_code
+        )
 
 
 # Recent authentication in a device login's session ---------------------------

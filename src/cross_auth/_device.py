@@ -4,7 +4,9 @@ A CLI or another input-constrained client asks ``POST /device/code`` for two
 codes: a long ``device_code`` it keeps, and a short ``user_code`` it shows the
 user with the application's ``verification_uri``. The user signs in there,
 enters the code and approves the request, while the device polls ``/token``
-with its device code until it gets a token.
+with its device code until it gets a token. An application can serve either
+side at endpoints of its own, through ``CrossAuth``'s methods, which run what
+the routes run.
 
 Approval only records the decision. The session is created by the poll that
 consumes it, through the ``login`` hooks like any other token, so a request
@@ -62,7 +64,7 @@ from ._session import (
 )
 from ._session_routes import _hook_error, _json, _responses, _session_endpoint
 from ._storage import SecondaryStorage, SessionRecord, session_status
-from .exceptions import CrossAuthException
+from .exceptions import CrossAuthException, DeviceCodeError
 from .hooks import (
     AfterDeviceApproveEvent,
     AfterDeviceCodeEvent,
@@ -118,7 +120,10 @@ class DeviceAuthorization(BaseModel):
 
 
 class DeviceAuthorizationResponse(BaseModel):
-    """The answer to ``POST /device/code`` (RFC 8628 section 3.2)."""
+    """The answer to ``POST /device/code`` (RFC 8628 section 3.2).
+
+    ``CrossAuth.start_device_authorization`` returns it too.
+    """
 
     device_code: str = Field(
         description="The code the device polls /token with", repr=False
@@ -272,29 +277,39 @@ def _check_code_rewrite(
         raise ValueError("device.code before hooks can only change metadata")
 
 
-def request_device_authorization(request: HTTPRequest, context: Context) -> Response:
-    """POST /device/code — start a device authorization request.
+def start_device_authorization(
+    context: Context,
+    request: HTTPRequest,
+    *,
+    client_id: str | None,
+    scope: str | None,
+) -> DeviceAuthorizationResponse | CrossAuthException:
+    """Store a device authorization request and return its codes.
 
-    The form has the registered ``client_id`` and, optionally, a ``scope``.
-    Answers with both codes, where to enter the user code, and how long and
-    how often to poll (RFC 8628 sections 3.1 and 3.2).
+    What ``POST /device/code`` and ``CrossAuth.start_device_authorization``
+    both run. ``request`` is the device's own: its address and user agent are
+    stored for the approval page, and the ``device.code`` hooks get it.
+
+    A refusal is returned, not raised, and nothing is stored: the route sends
+    it as an OAuth error and the method raises it. It is ``invalid_request``
+    without a ``client_id``, ``invalid_client`` for one that is not
+    registered, or what a ``device.code`` before hook raised. What the after
+    hook raises propagates instead, as hook exceptions do: the request is
+    stored by then, so neither caller may take it for a refusal.
     """
     device = _device_grant(context)
-    client_id = _form_value(request, "client_id")
-    if client_id is None:
-        return Response.error("invalid_request", "client_id is required")
+    if not client_id:
+        return CrossAuthException("invalid_request", "client_id is required")
     client = context.get_client(client_id)
     if client is None:
-        return Response.error("invalid_client", "Unknown client")
-    scope = _form_value(request, "scope")
+        return CrossAuthException("invalid_client", "Unknown client")
+    scope = scope or None
 
     event = BeforeDeviceCodeEvent(client_id=client_id, scope=scope, request=request)
     try:
         approved = context.hooks.run_before("device.code", event)
     except CrossAuthException as e:
-        # Answered with a 400, as the token endpoint answers its hooks' errors
-        # (RFC 8628 section 3.2).
-        return Response.error(e.error, e.error_description)
+        return e
     _check_code_rewrite(event, approved)
 
     now = datetime.now(tz=timezone.utc)
@@ -339,7 +354,7 @@ def request_device_authorization(request: HTTPRequest, context: Context) -> Resp
     )
 
     shown_code = format_user_code(user_code)
-    body = DeviceAuthorizationResponse(
+    return DeviceAuthorizationResponse(
         device_code=device_code,
         user_code=shown_code,
         verification_uri=device.verification_uri,
@@ -349,9 +364,28 @@ def request_device_authorization(request: HTTPRequest, context: Context) -> Resp
         expires_in=device.expires_in,
         interval=device.interval,
     )
+
+
+def request_device_authorization(request: HTTPRequest, context: Context) -> Response:
+    """POST /device/code — start a device authorization request.
+
+    The form has the registered ``client_id`` and, optionally, a ``scope``.
+    Answers with both codes, where to enter the user code, and how long and
+    how often to poll (RFC 8628 sections 3.1 and 3.2).
+    """
+    started = start_device_authorization(
+        context,
+        request,
+        client_id=_form_value(request, "client_id"),
+        scope=_form_value(request, "scope"),
+    )
+    if isinstance(started, CrossAuthException):
+        # Answered with a 400, as the token endpoint answers its hooks' errors
+        # (RFC 8628 section 3.2).
+        return Response.error(started.error, started.error_description)
     return Response(
         status_code=200,
-        body=body.model_dump_json(),
+        body=started.model_dump_json(),
         headers={
             "Content-Type": "application/json",
             "Cache-Control": "no-store",
@@ -499,8 +533,8 @@ def deny_device_authorization(context: Context, user_code: str) -> bool:
     return _decide(context, pending, _Decision(user_id=None))
 
 
-def _expired() -> CrossAuthException:
-    return CrossAuthException("expired_token", "The device code has expired")
+def _expired() -> DeviceCodeError:
+    return DeviceCodeError("expired_token", "The device code has expired")
 
 
 def _check_poll_rate(
@@ -537,15 +571,15 @@ def _check_poll_rate(
         ttl=ttl,
     )
     if too_soon:
-        raise CrossAuthException("slow_down", f"Wait {interval} seconds between polls")
+        raise DeviceCodeError("slow_down", f"Wait {interval} seconds between polls")
 
 
 def redeem_device_code(
     context: Context, *, client_id: str, device_code: str
 ) -> tuple[str, DeviceAuthorization]:
-    """Answer one poll of ``/token``: the approving user and the request.
+    """Answer one poll of the device: the approving user and the request.
 
-    Raises ``CrossAuthException`` with the RFC 8628 section 3.5 errors
+    Raises ``DeviceCodeError`` with the RFC 8628 section 3.5 errors
     otherwise: ``authorization_pending`` until the user decides, ``slow_down``
     for a poll too soon, ``access_denied`` once denied, and ``expired_token``
     once the request expired or a poll consumed its decision. A device code
@@ -555,7 +589,7 @@ def redeem_device_code(
     """
     client = context.get_client(client_id)
     if client is None:
-        raise CrossAuthException("invalid_client", "Unknown client")
+        raise DeviceCodeError("invalid_client", "Unknown client")
 
     storage = context.secondary_storage
     device_hash = _hash(device_code)
@@ -571,7 +605,7 @@ def redeem_device_code(
     except ValidationError:
         raise _expired() from None
     if data.client_id != client_id:
-        raise CrossAuthException(
+        raise DeviceCodeError(
             "invalid_grant", "The device code was issued to another client"
         )
     now = datetime.now(tz=timezone.utc)
@@ -584,7 +618,7 @@ def redeem_device_code(
     if raw_decision is None:
         # Also while an approval is between taking the user code and storing
         # its decision: the request is still there, so it is still pending.
-        raise CrossAuthException(
+        raise DeviceCodeError(
             "authorization_pending", "The user has not approved the request yet"
         )
     # This poll took the decision: end the request first, so every later poll
@@ -596,13 +630,13 @@ def redeem_device_code(
     except ValidationError:
         raise _expired() from None
     if decision.user_id is None:
-        raise CrossAuthException("access_denied", "The user denied the request")
+        raise DeviceCodeError("access_denied", "The user denied the request")
     if decision.session_id is not None and (
         active_session(context, decision.session_id, user_id=decision.user_id) is None
     ):
         # Revoking the approving session, as an account recovery does, must
         # also end what it approved and no poll has collected yet.
-        raise CrossAuthException(
+        raise DeviceCodeError(
             "access_denied", "The session that approved the request has ended"
         )
     return decision.user_id, _authorization(data, client)

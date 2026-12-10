@@ -23,14 +23,18 @@ from . import _mfa_flow as flow
 from ._accounts import require_committed_accounts
 from ._config import Config
 from ._device import (
+    DEVICE_CODE_GRANT_TYPE,
     DeviceAuthorization,
+    DeviceAuthorizationResponse,
     active_session,
     approve_device_authorization,
     deny_device_authorization,
     get_device_authorization,
+    start_device_authorization,
 )
 from ._fastapi_session import SessionCookieMiddleware as SessionCookieMiddleware
 from ._fastapi_session import queue_rolled_cookie, set_cookie
+from ._issuer import DeviceCodeGrantRequest, device_code_grant
 from ._mfa import (
     MFAStatus,
     SecondFactorRequired,
@@ -122,6 +126,7 @@ from .hooks import (
     LogoutScope,
 )
 from .hooks._types import HookEventName
+from .models.oauth_token_response import TokenResponse
 from .router import AuthRouter
 from .utils._response import Response as FlowResponse
 from .social_providers.oauth import OAuth2Provider
@@ -567,6 +572,69 @@ class CrossAuth:
         as for ``approve_device_authorization``.
         """
         return deny_device_authorization(self._context, user_code)
+
+    def start_device_authorization(
+        self, request: FastAPIRequest, *, client_id: str, scope: str | None = None
+    ) -> DeviceAuthorizationResponse:
+        """Start a device authorization request, as ``POST /device/code`` does.
+
+        For an endpoint of your own that a device calls, at your path and with
+        your bodies. ``request`` is the device's request: its address and user
+        agent are stored for the approval page, and the ``device.code`` hooks
+        get it, without the body or form, which you have read. Returns both
+        codes, where the user enters theirs, and how long and how often the
+        device may poll (RFC 8628 section 3.2); ``device_code`` is for the
+        device alone.
+
+        Raises ``CrossAuthException``, and stores nothing, for an empty
+        ``client_id`` (``invalid_request``), a client ``get_client`` does not
+        return (``invalid_client``), or a ``device.code`` before hook that
+        raises. Raises ``RuntimeError`` without ``OAuthServer(device=...)``.
+        """
+        started = start_device_authorization(
+            self._context, make_http_request(request), client_id=client_id, scope=scope
+        )
+        if isinstance(started, CrossAuthException):
+            raise started
+        return started
+
+    def redeem_device_code(
+        self, request: FastAPIRequest, *, client_id: str, device_code: str
+    ) -> TokenResponse:
+        """Answer one poll of a device, as ``/token`` does for the device code grant.
+
+        For an endpoint of your own that the device polls. Once the user has
+        approved, the poll that collects the approval returns the token, with
+        its ``access_token`` and ``expires_in``. That poll creates the
+        session, through the ``token.device_code`` and ``login`` hooks, with
+        ``login_method="device"`` and the address and user agent of
+        ``request``, or calls your ``token_issuer``. Later polls raise
+        ``expired_token``.
+
+        Until then this raises ``DeviceCodeError``, with the ``error`` and
+        ``error_description`` ``/token`` answers with:
+        ``authorization_pending``, ``slow_down``, ``access_denied``,
+        ``expired_token``, ``invalid_grant`` or ``invalid_client``. Answer
+        with them in your own format. A refusal that is not the grant's own
+        propagates as the ``CrossAuthException`` it is and ends the request:
+        one from ``user_can_authenticate``, from a ``token.device_code`` or
+        ``login`` before hook, or ``mfa_required`` when your ``requires_mfa``
+        challenges device logins. What a ``token.device_code`` after hook
+        raises propagates too, as it does from ``/token``: the token is issued
+        by then. Raises ``RuntimeError`` without ``OAuthServer(device=...)``.
+        """
+        token = device_code_grant(
+            DeviceCodeGrantRequest(
+                grant_type=DEVICE_CODE_GRANT_TYPE,
+                client_id=client_id,
+                device_code=device_code,
+            ),
+            self._context,
+            make_http_request(request),
+        )
+        if isinstance(token, CrossAuthException):
+            raise token
+        return token
 
     def sign_in_with_id_token(
         self,

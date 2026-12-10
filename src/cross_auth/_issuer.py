@@ -20,7 +20,7 @@ from ._authorization_code import (
 )
 from ._context import Context
 from ._mfa import SecondFactorRequired
-from ._device import DEVICE_CODE_GRANT_TYPE, redeem_device_code
+from ._device import DEVICE_CODE_GRANT_TYPE, _device_grant, redeem_device_code
 from ._password import _verify_and_upgrade
 from ._route import Route
 from ._tokens import IssuedToken, TokenIssueRequest
@@ -169,6 +169,72 @@ def _token_success(data: TokenResponse) -> Response:
         },
         cookies=[],
     )
+
+
+def device_code_grant(
+    request: DeviceCodeGrantRequest, context: Context, http_request: HTTPRequest
+) -> TokenResponse | CrossAuthException:
+    """Answer one poll of the device grant: its token, or why it gets none.
+
+    What ``/token`` and ``CrossAuth.redeem_device_code`` both run.
+    ``http_request`` is the device's own: the session stores its address and
+    user agent, and a ``token_issuer`` gets it.
+
+    A refusal is returned, not raised: the route sends it as an OAuth error
+    and the method raises it. What the ``token.device_code`` after hook raises
+    propagates instead, as hook exceptions do: the token is issued by then, so
+    neither caller may take it for a refusal.
+    """
+    # A RuntimeError without the grant, for the method: /token does not get
+    # here without it.
+    _device_grant(context)
+    try:
+        user_id, authorization = redeem_device_code(
+            context, client_id=request.client_id, device_code=request.device_code
+        )
+        # The poll has consumed the approval: from here a refusal ends the
+        # request, as a refused code exchange does.
+        context.hooks.run_before(
+            "token.device_code",
+            BeforeTokenDeviceCodeEvent(
+                client_id=request.client_id,
+                user_id=user_id,
+                scope=authorization.scope,
+            ),
+        )
+        # The login hooks and user_can_authenticate run again here, at the
+        # poll: the user may have been refused since approving.
+        issued = context.issue_token_result(
+            TokenIssueRequest(
+                user_id=user_id,
+                client_id=request.client_id,
+                grant_type="device_code",
+                scope=authorization.scope,
+                http_request=http_request,
+                login_method="device",
+            ),
+            client_name=authorization.client_name,
+        )
+    except SecondFactorRequired as required:
+        # Core's own signal for a challenge to store. The device has nowhere
+        # to enter a code, so there is none: the request ends with the error.
+        return CrossAuthException(
+            required.error, required.error_description, required.status_code
+        )
+    except CrossAuthException as e:
+        return e
+
+    token_data = _bearer_token(issued)
+
+    after_event = AfterTokenDeviceCodeEvent(
+        request=request,
+        user_id=user_id,
+        device_authorization=authorization,
+        token_response=token_data,
+    )
+    issued.on_commit(lambda: context.hooks.run_after("token.device_code", after_event))
+
+    return token_data
 
 
 class Issuer:
@@ -500,56 +566,9 @@ class Issuer:
         context: Context,
         http_request: HTTPRequest,
     ) -> Response:
-        try:
-            user_id, authorization = redeem_device_code(
-                context, client_id=request.client_id, device_code=request.device_code
-            )
-        except CrossAuthException as e:
-            return self._error_response(e.error, e.error_description)
-
-        # The poll has consumed the approval: from here a refusal ends the
-        # request, as a refused code exchange does.
-        try:
-            context.hooks.run_before(
-                "token.device_code",
-                BeforeTokenDeviceCodeEvent(
-                    client_id=request.client_id,
-                    user_id=user_id,
-                    scope=authorization.scope,
-                ),
-            )
-        except CrossAuthException as e:
-            return self._error_response(e.error, e.error_description)
-
-        try:
-            # The login hooks and user_can_authenticate run again here, at
-            # the poll: the user may have been refused since approving.
-            issued = context.issue_token_result(
-                TokenIssueRequest(
-                    user_id=user_id,
-                    client_id=request.client_id,
-                    grant_type="device_code",
-                    scope=authorization.scope,
-                    http_request=http_request,
-                    login_method="device",
-                ),
-                client_name=authorization.client_name,
-            )
-        except CrossAuthException as e:
-            return self._error_response(e.error, e.error_description)
-
-        token_data = _bearer_token(issued)
-
-        after_event = AfterTokenDeviceCodeEvent(
-            request=request,
-            user_id=user_id,
-            device_authorization=authorization,
-            token_response=token_data,
-        )
-        issued.on_commit(
-            lambda: context.hooks.run_after("token.device_code", after_event)
-        )
-
+        token_data = device_code_grant(request, context, http_request)
+        if isinstance(token_data, CrossAuthException):
+            return self._error_response(token_data.error, token_data.error_description)
         return _token_success(token_data)
 
     def routes(self, *, password_grant: bool, device_grant: bool) -> list[Route]:

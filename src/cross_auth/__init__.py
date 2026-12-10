@@ -1,7 +1,7 @@
 from cross_auth._clients import ClientResolver, OAuthClient
 from cross_auth._config import AccountLinkingConfig, Config
 from cross_auth._context import Context
-from cross_auth._device import DeviceAuthorization
+from cross_auth._device import DeviceAuthorization, DeviceAuthorizationResponse
 from cross_auth._email import normalize_email
 from cross_auth._mfa import MFAConfig
 from cross_auth._oauth_server import DeviceGrant, OAuthServer
@@ -66,6 +66,7 @@ __all__ = [
     "Context",
     "ClientResolver",
     "DeviceAuthorization",
+    "DeviceAuthorizationResponse",
     "DeviceGrant",
     "OAuthClient",
     "OAuthServer",

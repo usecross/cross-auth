@@ -177,6 +177,37 @@ Denies the request, so the poll that collects the denial gets `access_denied`.
 Call it for a signed-in user, as you do the approval. Returns as
 `approve_device_authorization` does.
 
+### `start_device_authorization(request, client_id=..., scope=None)`
+
+Starts a device authorization request, as `POST /device/code` does, for an
+endpoint of your own that the device calls. `request` is the device's request:
+its address and user agent are stored for the approval page, and the
+[`device.code`](/docs/hooks#devicecode) hooks get it, without its body or form.
+Returns a `DeviceAuthorizationResponse` (`device_code`, `user_code`,
+`verification_uri`, `verification_uri_complete`, `expires_in`, `interval`).
+Raises `CrossAuthException` and stores nothing for an empty `client_id`
+(`invalid_request`), a client `get_client` does not return (`invalid_client`),
+or a `device.code` before hook that raises.
+
+### `redeem_device_code(request, client_id=..., device_code=...)`
+
+Answers one poll of the device, as `/token` does for the device code grant, for
+an endpoint of your own that the device polls. Once the user has approved, the
+poll that collects the approval returns a `TokenResponse` with the
+`access_token` and its `expires_in`. That poll creates the session, through the
+[`token.device_code`](/docs/hooks#tokendevice-code) and `login` hooks, with the
+address and user agent of `request`, or calls your `token_issuer`. Until then it
+raises `DeviceCodeError`, from `cross_auth.exceptions`, whose `error` is
+`authorization_pending`, `slow_down`, `access_denied`, `expired_token`,
+`invalid_grant` or `invalid_client`, with the `error_description` `/token`
+sends. A refusal that is not the grant's own is raised as the
+`CrossAuthException` it is and ends the request: one from
+`user_can_authenticate`, from a `token.device_code` or `login` before hook, or
+`mfa_required` when your `requires_mfa` challenges device logins.
+`DeviceCodeError` is a `CrossAuthException` too. What a `token.device_code`
+after hook raises propagates as well, once the token is issued. See
+[Serve the device's endpoints yourself](/docs/oauth#serve-the-devices-endpoints-yourself).
+
 The device methods need `OAuthServer(device=DeviceGrant(...))` and raise
 `RuntimeError` without it; see
 [Device Authorization Grant](/docs/oauth#device-authorization-grant).

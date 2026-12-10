@@ -682,14 +682,16 @@ grant's token exchange has its own
 
 ### `device.code`
 
-Runs when a device asks `POST /device/code` for its codes, once Cross-Auth has
-found its client. The before event has the `client_id`, the requested `scope`
-and the device's `request`, so a hook can read a header or form field the device
-sent. Return the event with another `metadata` to attach JSON values to the
-request: `get_device_authorization` and the lookup route return them, so your
-approval page can show, for example, which tool asked. Only `metadata` is
-replaceable; a hook that raises `CrossAuthException` refuses the request with
-that OAuth error. The after event has the stored request as a
+Runs when a device asks `POST /device/code` for its codes, or your own endpoint
+calls `start_device_authorization`, once Cross-Auth has found its client. The
+before event has the `client_id`, the requested `scope` and the device's
+`request`, so a hook can read a header or form field the device sent. From
+`start_device_authorization` the request has its headers but no body or form:
+your endpoint has read them. Return the event with another `metadata` to attach
+JSON values to the request: `get_device_authorization` and the lookup route
+return them, so your approval page can show, for example, which tool asked. Only
+`metadata` is replaceable; a hook that raises `CrossAuthException` refuses the
+request with that OAuth error. The after event has the stored request as a
 `DeviceAuthorization`.
 
 ```python
@@ -840,13 +842,14 @@ def audit_auth_code_grant(
 
 ### `token.device_code`
 
-Runs when a device's poll finds its request approved, before Cross-Auth issues
-the token. The poll has already consumed the approval: a before hook that raises
-ends the request with its OAuth error, and later polls get `expired_token`. The
-`login` hooks then run around the new session, with `login_method="device"`, and
-`user_can_authenticate` is asked again. The after event has the approving
-`user_id`, the request as a `DeviceAuthorization`, and the `token_response`.
-This before hook is policy-only and must return `None`.
+Runs when a device's poll finds its request approved, at `/token` or through
+`redeem_device_code`, before Cross-Auth issues the token. The poll has already
+consumed the approval: a before hook that raises ends the request with its OAuth
+error, and later polls get `expired_token`. The `login` hooks then run around
+the new session, with `login_method="device"`, and `user_can_authenticate` is
+asked again. The after event has the approving `user_id`, the request as a
+`DeviceAuthorization`, and the `token_response`. This before hook is policy-only
+and must return `None`.
 
 ```python
 from cross_auth.hooks import AfterTokenDeviceCodeEvent, BeforeTokenDeviceCodeEvent
