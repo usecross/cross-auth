@@ -1575,6 +1575,43 @@ def test_wrong_passwords_lock_reauthentication(
     assert reported == [("password", "invalid_password")] * 3 + [("password", "locked")]
 
 
+def test_a_failing_hook_does_not_leave_a_correct_proof_counted(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+) -> None:
+    """A correct proof clears its count before ``mfa.verify`` runs, so retrying
+    after the hook failed is not refused as one attempt too many."""
+    auth = make_auth(
+        engine,
+        secondary_storage,
+        accounts_storage,
+        session_storage,
+        fake_provider,
+        lockout_failures=2,
+    )
+    failed: list[Any] = []
+
+    def fails_once_on_success(event: Any) -> None:
+        if event.reason is None and not failed:
+            failed.append(event)
+            raise RuntimeError("the hook is down")
+
+    auth.after("mfa.verify")(fails_once_on_success)
+    with app_for(auth) as client:
+        assert client.post("/login").status_code == 200
+        wrong = client.post("/reauthenticate", json={"password": "not it"})
+        assert wrong.status_code == 400
+        with pytest.raises(RuntimeError, match="the hook is down"):
+            client.post("/reauthenticate", json={"password": TEST_PASSWORD})
+
+        retried = client.post("/reauthenticate", json={"password": TEST_PASSWORD})
+
+    assert retried.status_code == 200, retried.json()
+
+
 def test_a_correct_proof_clears_only_its_own_count(
     engine: Any,
     secondary_storage: Any,

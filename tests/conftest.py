@@ -833,8 +833,9 @@ def redis_client() -> Generator[Any, None, None]:
     """A client for a real Redis server in a container; skipped without Docker."""
     from testcontainers.redis import RedisContainer
 
-    container = RedisContainer("redis:7-alpine")
     try:
+        # Without Docker, building the container can fail as well as starting it.
+        container = RedisContainer("redis:7-alpine")
         container.start()
     except Exception as exc:
         if os.environ.get("CI"):

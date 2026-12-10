@@ -1001,8 +1001,12 @@ class MFA:
             self._verified(user_key, "reauthenticate", method, "locked")
             raise _reauthentication_locked()
 
+        # A correct proof clears its count before the hook runs, so a hook that
+        # fails does not leave it counted.
         if password is not None:
             correct = self.has_password(user) and self.verify_password(user, password)
+            if correct:
+                self.secondary_storage.delete(attempts_key)
             self._verified(
                 user_key,
                 "reauthenticate",
@@ -1017,8 +1021,9 @@ class MFA:
             checked = self._check(
                 user.id, code=code, recovery_code=recovery_code, sign_in=False
             )
+            if checked.reason is None:
+                self.secondary_storage.delete(attempts_key)
             self._report(user_key, "reauthenticate", checked)
-        self.secondary_storage.delete(attempts_key)
         return _now() + timedelta(seconds=self.config["reauthentication_max_age"])
 
     # Turning 2FA on and off -----------------------------------------------
