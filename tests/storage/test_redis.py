@@ -1,3 +1,6 @@
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import cast
 from unittest.mock import Mock
 
@@ -32,6 +35,15 @@ class FakeRedis:
     def set(self, name: str, value: str, ex: int | None = None) -> None:
         self.data[name] = self._encode(value)
         self.last_ex = ex
+
+    def eval(self, script: str, numkeys: int, key: str, ttl: int) -> int:
+        """Run the increment script: INCR, and EXPIRE on the first count."""
+        assert "INCR" in script and numkeys == 1
+        count = int(self.data.get(key, b"0")) + 1
+        self.data[key] = self._encode(str(count))
+        if count == 1:
+            self.last_ex = ttl
+        return count
 
     def get(self, name: str) -> RedisValue:
         return self._read(self.data.get(name))
@@ -186,3 +198,44 @@ def test_client_exposes_underlying_client():
     client = _typed(FakeRedis())
 
     assert RedisStorage(client).client is client
+
+
+def test_increment_counts_from_one_and_sets_the_expiry_once():
+    client = FakeRedis()
+    storage = RedisStorage(_typed(client))
+
+    assert storage.increment("attempts", ttl=60) == 1
+    assert client.last_ex == 60
+    assert storage.increment("attempts", ttl=30) == 2
+    # The counter keeps the expiry it was created with.
+    assert client.last_ex == 60
+
+
+def test_increment_with_non_positive_ttl_stores_nothing():
+    client = FakeRedis()
+    storage = RedisStorage(_typed(client))
+    storage.increment("attempts", ttl=60)
+
+    assert storage.increment("attempts", ttl=0) == 1
+    assert storage.get("attempts") is None
+
+
+def test_concurrent_increments_on_a_real_server_count_every_attempt(redis_client):
+    storage = RedisStorage(redis_client)
+    key = f"attempts:{uuid.uuid4()}"
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        counts = list(pool.map(lambda _: storage.increment(key, ttl=60), range(40)))
+
+    assert sorted(counts) == list(range(1, 41))
+    assert 0 < redis_client.ttl(key) <= 60
+
+
+def test_a_counter_on_a_real_server_starts_over_once_expired(redis_client):
+    storage = RedisStorage(redis_client)
+    key = f"attempts:{uuid.uuid4()}"
+    assert [storage.increment(key, ttl=1) for _ in range(2)] == [1, 2]
+
+    time.sleep(1.2)
+
+    assert storage.increment(key, ttl=1) == 1

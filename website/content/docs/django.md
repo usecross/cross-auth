@@ -1601,11 +1601,11 @@ sign-in.
 
 ### Expired sign-in state
 
-`DjangoSecondaryStorage.get()` and `pop()` treat expired values as absent, so
-expiry does not depend on a cleanup job. `set()` no longer sweeps unrelated
-expired rows from `cross_auth_expiringvalue` on each write. Reclaim those rows
-by calling `clear_expired()` from your own scheduled management command or
-periodic task, with Django initialized:
+`DjangoSecondaryStorage.get()`, `pop()` and `increment()` treat expired values
+as absent, so expiry does not depend on a cleanup job. `set()` no longer sweeps
+unrelated expired rows from `cross_auth_expiringvalue` on each write. Reclaim
+those rows by calling `clear_expired()` from your own scheduled management
+command or periodic task, with Django initialized:
 
 ```python
 from cross_auth.django.storage import DjangoSecondaryStorage

@@ -1,3 +1,4 @@
+import os
 import time
 import uuid
 from collections.abc import Callable, Generator, Mapping
@@ -111,6 +112,15 @@ class MemoryStorage(SecondaryStorage):
         value = self.get(key)
         self.data.pop(key, None)
         return value
+
+    def increment(self, key: str, ttl: int) -> int:
+        current = self.get(key)
+        if current is None:
+            self.set(key, "1", ttl=ttl)
+            return 1
+        count = int(current) + 1
+        self.data[key] = (str(count), self.data[key][1])
+        return count
 
 
 @dataclass
@@ -812,3 +822,21 @@ def legacy_password_grant() -> pytest.WarningsRecorder:
     return pytest.warns(
         DeprecationWarning, match="The OAuth password grant is deprecated"
     )
+
+
+@pytest.fixture(scope="module")
+def redis_client() -> Generator[Any, None, None]:
+    """A client for a real Redis server in a container; skipped without Docker."""
+    from testcontainers.redis import RedisContainer
+
+    container = RedisContainer("redis:7-alpine")
+    try:
+        container.start()
+    except Exception as exc:
+        if os.environ.get("CI"):
+            raise
+        pytest.skip(f"Docker unavailable for testcontainers: {exc}")
+    try:
+        yield container.get_client()
+    finally:
+        container.stop()

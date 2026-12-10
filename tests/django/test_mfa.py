@@ -711,6 +711,33 @@ def test_a_device_logins_session_must_reauthenticate_before_changing_2fa(
     assert allowed.status_code == 200, allowed.content
 
 
+def test_wrong_passwords_lock_reauthentication(
+    client: Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The view answers a refusal with a response, not an exception, so
+    ATOMIC_REQUESTS commits each attempt's count instead of rolling it back."""
+    make_user()
+    monkeypatch.setitem(connections["default"].settings_dict, "ATOMIC_REQUESTS", True)
+    with _mfa_settings(lockout_failures=3):
+        password_login(client)
+        client.get("/")
+        headers = {"X-CSRFToken": client.cookies["csrftoken"].value}
+
+        def reauthenticate(password: str) -> Any:
+            return client.post(
+                "/auth/reauthenticate",
+                {"password": password},
+                content_type="application/json",
+                headers=headers,
+            )
+
+        assert [reauthenticate("not it").status_code for _ in range(3)] == [400] * 3
+        locked = reauthenticate(PASSWORD)
+
+    assert locked.status_code == 429
+    assert locked.json()["error"] == "mfa_locked"
+
+
 def test_force_login_leaves_a_user_with_2fa_anonymous() -> None:
     user = make_user()
     add_totp(user)

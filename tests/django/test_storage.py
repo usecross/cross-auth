@@ -646,6 +646,25 @@ class TestSecondaryStorage:
         assert results == [None, "new"]
         assert secondary.get("state") is None
 
+    def test_increment_counts_until_the_counter_expires(
+        self, secondary: DjangoSecondaryStorage
+    ) -> None:
+        with time_machine.travel(timezone.now(), tick=False) as clock:
+            assert [secondary.increment("n", ttl=10) for _ in range(3)] == [1, 2, 3]
+            clock.shift(timedelta(seconds=5))
+            # Counting does not extend the expiry.
+            assert secondary.increment("n", ttl=10) == 4
+            clock.shift(timedelta(seconds=6))
+            assert secondary.increment("n", ttl=10) == 1
+
+    @pytest.mark.django_db(transaction=True)
+    def test_concurrent_increments_count_every_attempt(
+        self, secondary: DjangoSecondaryStorage
+    ) -> None:
+        counts = run_in_threads(4, lambda index: secondary.increment("n", ttl=60))
+        # A thread that raised would leave its count out.
+        assert sorted(c for c in counts if isinstance(c, int)) == [1, 2, 3, 4]
+
     def test_pop_returns_a_value_once(self, secondary: DjangoSecondaryStorage) -> None:
         secondary.set("state", "value", ttl=60)
 

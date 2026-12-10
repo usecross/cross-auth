@@ -160,6 +160,15 @@ class SecondaryStorage(Protocol):
         """Atomically get and delete a key. Returns None if key doesn't exist."""
         ...
 
+    def increment(self, key: str, ttl: int) -> int:
+        """Atomically add one to a counter and return the new count.
+
+        A missing or expired key starts at 1 and expires ``ttl`` seconds later;
+        incrementing does not extend it. The expiry must be enforced: for an
+        attempt counter it is the only thing that ends the lockout.
+        """
+        ...
+
 
 class SessionRecord(Protocol):
     @property

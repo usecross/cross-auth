@@ -9,6 +9,15 @@ if TYPE_CHECKING:
 RedisValue = bytes | str | None
 
 
+_INCREMENT_SCRIPT = """
+local count = redis.call('INCR', KEYS[1])
+if count == 1 then
+    redis.call('EXPIRE', KEYS[1], ARGV[1])
+end
+return count
+"""
+
+
 def _decode(value: RedisValue) -> str | None:
     """Normalize a redis response to ``str | None``.
 
@@ -113,3 +122,16 @@ class RedisStorage:
         Uses Redis ``GETDEL``, available on server 6.2 and newer.
         """
         return _decode(self._client.getdel(key))
+
+    def increment(self, key: str, ttl: int) -> int:
+        """Atomically add one to a counter and return the new count.
+
+        A script runs ``INCR`` and gives a new counter its expiry, so no
+        counter is left without one. Being one command on one key, it also
+        works on Redis Cluster, which refuses ``MULTI`` pipelines.
+        """
+        if ttl <= 0:
+            # Already expired; Redis rejects EXPIRE <= 0 by deleting the key.
+            self._client.delete(key)
+            return 1
+        return int(self._client.eval(_INCREMENT_SCRIPT, 1, key, ttl))

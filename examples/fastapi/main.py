@@ -147,6 +147,16 @@ class MemorySecondaryStorage:
         with self._lock:
             return self._read(key, consume=True)
 
+    def increment(self, key: str, ttl: int) -> int:
+        with self._lock:
+            current = self._read(key, consume=False)
+            if current is None:
+                self.data[key] = ("1", time.monotonic() + ttl)
+                return 1
+            count = int(current) + 1
+            self.data[key] = (str(count), self.data[key][1])
+            return count
+
 
 # SQLModel base classes provide the common auth fields. The application owns
 # primary keys, relationships, identity constraints, and provider credentials.

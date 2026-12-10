@@ -494,6 +494,7 @@ class SecondaryStorage(Protocol):
     def get(self, key: str) -> str | None: ...
     def delete(self, key: str): ...
     def pop(self, key: str) -> str | None: ...
+    def increment(self, key: str, ttl: int) -> int: ...
 ```
 
 **Implementations must honor `ttl`** (seconds until expiry). The callback checks
@@ -502,6 +503,15 @@ remove abandoned state and expire other temporary records. `RedisStorage`
 enforces it natively via Redis `EX`; a hand-rolled in-memory store must track
 and check expiry itself. The example app's `MemorySecondaryStorage`
 (`examples/fastapi/main.py`) shows the pattern.
+
+**`pop` and `increment` must be atomic.** `pop` returns a value to one caller
+only. `increment` adds one to a counter and returns the new count; a missing or
+expired counter starts at 1 and expires `ttl` seconds later, and counting does
+not extend it. Two requests that count at the same moment must get different
+counts: two-factor authentication uses it to limit
+[reauthentication attempts](/docs/two-factor#turning-2fa-on-and-off), and the
+expiry is what ends the lockout. `RedisStorage` runs `INCR` and the first
+`EXPIRE` in one script, which also works on Redis Cluster.
 
 ### Connection ownership and migration
 

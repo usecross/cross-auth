@@ -74,6 +74,9 @@ class MFAConfig(TypedDict, total=False):
     max_attempts: int
     # Wrong codes, across sign-ins and factors, that lock a user's 2FA, and
     # for how many seconds. Defaults 10 and 900; at most 30 days locked.
+    # Reauthenticating has budgets of its own with the same numbers, one for
+    # passwords and one for codes: each allows that many attempts in that
+    # many seconds from the first, and a correct proof clears its own.
     lockout_failures: int
     lockout_seconds: int
     # Seconds after signing in or reauthenticating during which the user may
@@ -141,6 +144,11 @@ _ENROLLMENT_KEY = "mfa:enrollment:{digest}"
 # A marker that changes each time the user's sessions are revoked; challenges
 # started under an older one are void.
 _REVOKED_KEY = "mfa:revoked:{digest}"
+# Reauthentication attempts, counted apart from sign-in's failures so that a
+# signed-in session cannot lock its user out of signing in. ``proof`` is
+# "password" or "code" (a TOTP or recovery code): a correct password must not
+# clear the count of wrong codes, nor the other way round.
+_REAUTH_ATTEMPTS_KEY = "mfa:reauth-attempts:{proof}:{digest}"
 
 # What a challenge finishes: a cookie or bearer session, a password grant's
 # token, an OAuth client's authorization code, an OAuth callback's browser
@@ -440,6 +448,12 @@ class SecondFactorRequired(CrossAuthException):
 
 def _invalid_code() -> CrossAuthException:
     return CrossAuthException("invalid_code", "The code is not correct")
+
+
+def _reauthentication_locked() -> CrossAuthException:
+    return CrossAuthException(
+        "mfa_locked", "Too many failed attempts; try again later", status_code=429
+    )
 
 
 def resolve_config(config: MFAConfig) -> dict[str, Any]:
@@ -820,9 +834,19 @@ class MFA:
         return checked.method
 
     def _check(
-        self, user_id: Any, *, code: str | None, recovery_code: str | None
+        self,
+        user_id: Any,
+        *,
+        code: str | None,
+        recovery_code: str | None,
+        sign_in: bool = True,
     ) -> _Checked:
-        """What the stores made of the code; the caller runs the hook."""
+        """What the stores made of the code; the caller runs the hook.
+
+        A reauthentication (``sign_in=False``) is refused while sign-in is
+        locked, but it neither adds to sign-in's count of wrong codes nor
+        clears it: it counts its own attempts.
+        """
         _require_one_code(code, recovery_code)
         user_key = str(user_id)
         now = _now()
@@ -879,7 +903,7 @@ class MFA:
                 remaining = self.storage.count_recovery_codes(user_id)
 
         if not passed:
-            if factors:
+            if factors and sign_in:
                 failures = self.storage.record_failure(user_id)
                 if failures >= self.config["lockout_failures"]:
                     self.storage.lock(
@@ -888,7 +912,9 @@ class MFA:
                     )
             return _Checked(method, "invalid_code")
 
-        if any(f.failed_attempts or f.locked_until is not None for f in factors):
+        if sign_in and any(
+            f.failed_attempts or f.locked_until is not None for f in factors
+        ):
             self.storage.reset_failures(user_id)
         return _Checked(method, None, remaining)
 
@@ -947,7 +973,10 @@ class MFA:
     ) -> datetime:
         """Check one proof of identity; return until when 2FA changes are allowed.
 
-        The caller records the time on the session.
+        The caller records the time on the session. Passwords and codes each
+        allow ``lockout_failures`` attempts in ``lockout_seconds``; past that
+        this raises ``mfa_locked`` (429) without checking the proof. Wrong
+        codes here do not count toward sign-in's lockout.
         """
         given = [
             value for value in (password, code, recovery_code) if value is not None
@@ -957,10 +986,25 @@ class MFA:
                 "invalid_request",
                 "Give exactly one of password, code and recovery_code",
             )
+        user_key = str(user.id)
+        if password is not None:
+            proof, method = "password", "password"
+        else:
+            proof, method = "code", "totp" if code is not None else "recovery_code"
+        # The attempt is counted before it is checked, so requests sent
+        # together cannot all be checked before the first one is counted.
+        attempts_key = _REAUTH_ATTEMPTS_KEY.format(proof=proof, digest=digest(user_key))
+        attempts = self.secondary_storage.increment(
+            attempts_key, ttl=self.config["lockout_seconds"]
+        )
+        if attempts > self.config["lockout_failures"]:
+            self._verified(user_key, "reauthenticate", method, "locked")
+            raise _reauthentication_locked()
+
         if password is not None:
             correct = self.has_password(user) and self.verify_password(user, password)
             self._verified(
-                str(user.id),
+                user_key,
                 "reauthenticate",
                 "password",
                 None if correct else "invalid_password",
@@ -970,8 +1014,11 @@ class MFA:
                     "invalid_password", "The password is not correct"
                 )
         else:
-            checked = self._check(user.id, code=code, recovery_code=recovery_code)
-            self._report(str(user.id), "reauthenticate", checked)
+            checked = self._check(
+                user.id, code=code, recovery_code=recovery_code, sign_in=False
+            )
+            self._report(user_key, "reauthenticate", checked)
+        self.secondary_storage.delete(attempts_key)
         return _now() + timedelta(seconds=self.config["reauthentication_max_age"])
 
     # Turning 2FA on and off -----------------------------------------------

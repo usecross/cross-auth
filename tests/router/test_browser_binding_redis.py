@@ -1,34 +1,16 @@
 """Real Redis proves callback and link-code consumption is atomic across workers."""
 
-import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-import pytest
 import respx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from testcontainers.redis import RedisContainer
 
 from cross_auth.storage.redis import RedisStorage
 
 from .conftest import mock_token_and_userinfo, start_provider_auth, store_link_code
-
-
-@pytest.fixture(scope="module")
-def redis_client():
-    container = RedisContainer("redis:7-alpine")
-    try:
-        container.start()
-    except Exception as exc:
-        if os.environ.get("CI"):
-            raise
-        pytest.skip(f"Docker unavailable for testcontainers: {exc}")
-    try:
-        yield container.get_client()
-    finally:
-        container.stop()
 
 
 @respx.mock
