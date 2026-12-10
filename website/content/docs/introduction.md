@@ -55,7 +55,7 @@ auth = CrossAuth(
 
 
 # Authenticate + login: creates session + sets cookie on the response
-async def login_endpoint(email: str, password: str):
+def login_endpoint(email: str, password: str):
     user = auth.authenticate(email, password)
     if user is None:
         return JSONResponse({"error": "Invalid email or password"}, status_code=401)
@@ -65,7 +65,7 @@ async def login_endpoint(email: str, password: str):
 
 
 # Logout: deletes session + clears cookie on the response
-async def logout_endpoint(request: Request):
+def logout_endpoint(request: Request):
     response = JSONResponse({"message": "logged out"})
     auth.logout(request, response=response)
     return response

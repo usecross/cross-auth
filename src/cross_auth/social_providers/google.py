@@ -86,11 +86,7 @@ class GoogleProvider(OIDCProvider):
         claims: dict[str, Any],
         extra: dict[str, Any] | None = None,
     ) -> UserInfo:
-        info: UserInfo = {
-            "id": claims["sub"],
-            "email": claims.get("email"),
-            "email_verified": claims.get("email_verified"),
-        }
+        info = super().extract_user_info_from_claims(claims, extra)
         if name := claims.get("name"):
             info["name"] = name
         return info

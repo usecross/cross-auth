@@ -8,7 +8,6 @@ from typing import Annotated, Any, cast
 from urllib.parse import urlencode
 
 import cross_auth
-from cross_web import HTTPRequest
 import bcrypt
 from fastapi import Depends, FastAPI, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -26,12 +25,10 @@ from cross_inertia.fastapi import InertiaDep
 from cross_auth import (
     OAuthClient,
     OAuthServer,
-    SecondaryStorage,
     SessionConfig,
     SessionStatus,
 )
 from cross_auth import User as UserProtocol
-from cross_auth._session import get_current_user as get_session_user
 from cross_auth.exceptions import CrossAuthException, MFARequired
 from cross_auth.fastapi import CrossAuth, SessionCookieMiddleware
 from cross_auth.hooks import (
@@ -117,7 +114,7 @@ CLIENT_REDIRECT_URIS = [
 ]
 
 
-class MemorySecondaryStorage(SecondaryStorage):
+class MemorySecondaryStorage:
     def __init__(self) -> None:
         self.data: dict[str, tuple[str, float | None]] = {}
         self._lock = threading.Lock()
@@ -374,20 +371,6 @@ def require_two_factor(user: UserProtocol, login_method: str | None) -> bool:
     return True
 
 
-def resolve_auth_user(request: HTTPRequest) -> User | None:
-    session_user = get_session_user(
-        request,
-        session_storage,
-        accounts_storage,
-        SESSION_CONFIG,
-        user_can_authenticate=user_can_authenticate,
-    )
-    if session_user is not None:
-        return cast(User, session_user)
-
-    return None
-
-
 github = GitHubProvider(
     client_id="demo-client",
     client_secret="demo-secret",
@@ -477,7 +460,6 @@ auth = CrossAuth(
     storage=secondary_storage,
     accounts_storage=accounts_storage,
     session_storage=session_storage,
-    get_user_from_request=resolve_auth_user,
     user_can_authenticate=user_can_authenticate,
     mfa_storage=mfa_storage,
     requires_mfa=require_two_factor if REQUIRE_2FA else None,

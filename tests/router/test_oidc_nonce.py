@@ -13,9 +13,12 @@ from cross_auth._auth_flow import LinkCodeData
 from cross_auth.social_providers.oidc import OIDCProvider
 from cross_auth.social_providers.oauth import CallbackData
 
-from .conftest import load_auth_request
-from .test_link_flow import _LINK_CODE_CHALLENGE, _LINK_CODE_VERIFIER
-from .test_token_flow import _AUTHZ_PARAMS
+from .conftest import (
+    AUTHZ_PARAMS,
+    LINK_CODE_CHALLENGE,
+    LINK_CODE_VERIFIER,
+    load_auth_request,
+)
 
 
 class NonceProvider(OIDCProvider):
@@ -73,7 +76,7 @@ def _start(client, flow):
             json={
                 "client_id": "app-client",
                 "redirect_uri": "http://client.example/cb",
-                "code_challenge": _LINK_CODE_CHALLENGE,
+                "code_challenge": LINK_CODE_CHALLENGE,
                 "code_challenge_method": "S256",
             },
         )
@@ -83,7 +86,7 @@ def _start(client, flow):
         path = {"session": "login", "token": "authorize", "connect": "connect"}[flow]
         response = client.get(
             f"/fake/{path}",
-            params=_AUTHZ_PARAMS if flow == "token" else None,
+            params=AUTHZ_PARAMS if flow == "token" else None,
             headers={"Authorization": "Bearer test"},
         )
         assert response.status_code == 302
@@ -180,7 +183,7 @@ def test_oidc_link_preserves_nonce_and_checks_it_at_finalization(
     response = client.post(
         "/fake/finalize-link",
         headers={"Authorization": "Bearer test"},
-        json={"link_code": link_code, "code_verifier": _LINK_CODE_VERIFIER},
+        json={"link_code": link_code, "code_verifier": LINK_CODE_VERIFIER},
     )
 
     if claim == "match":
@@ -282,7 +285,7 @@ def test_provider_data_survives_until_user_info_fetch(
         response = client.post(
             "/fake/finalize-link",
             headers={"Authorization": "Bearer test"},
-            json={"link_code": link_code, "code_verifier": _LINK_CODE_VERIFIER},
+            json={"link_code": link_code, "code_verifier": LINK_CODE_VERIFIER},
         )
         assert response.status_code == 200
 

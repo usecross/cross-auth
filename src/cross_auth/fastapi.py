@@ -14,34 +14,19 @@ from typing import (
     overload,
 )
 
-from cross_web import AsyncHTTPRequest, HTTPRequest
+from cross_web import HTTPRequest
 from cross_web import Response as CrossWebResponse
 from fastapi import HTTPException
 from fastapi import Request as FastAPIRequest
 from fastapi import Response as FastAPIResponse
 
+from . import _mfa_flow as flow
 from ._accounts import require_committed_accounts
 from ._config import Config
 from ._fastapi_session import SessionCookieMiddleware as SessionCookieMiddleware
 from ._fastapi_session import queue_rolled_cookie, set_cookie
 from ._mfa import MFAStatus, RequiresMFA, TotpConfirmation, TotpEnrollment
-from ._mfa_flow import (
-    MFASession,
-    PendingMFA,
-    finish_challenge,
-)
-from ._mfa_flow import (
-    confirm_challenge_enrollment as _confirm_challenge_enrollment,
-)
-from ._mfa_flow import confirm_totp_enrollment as _confirm_totp_enrollment
-from ._mfa_flow import get_pending_mfa as _get_pending_mfa
-from ._mfa_flow import get_status as _get_mfa_status
-from ._mfa_flow import reauthenticate as _reauthenticate
-from ._mfa_flow import regenerate_recovery_codes as _regenerate_recovery_codes
-from ._mfa_flow import remove_mfa_factor as _remove_mfa_factor
-from ._mfa_flow import require_mfa
-from ._mfa_flow import start_challenge_enrollment as _start_challenge_enrollment
-from ._mfa_flow import start_totp_enrollment as _start_totp_enrollment
+from ._mfa_flow import MFASession, PendingMFA
 from ._login import (
     issue_bearer_session,
     login_with_session,
@@ -117,7 +102,6 @@ from .hooks import (
     BeforeTokenAuthorizationCodeEvent,
     BeforeTokenPasswordEvent,
     BeforeUserCreateEvent,
-    HookRegistry,
     LogoutScope,
 )
 from .hooks._types import HookEventName
@@ -228,7 +212,6 @@ class CrossAuth:
             base_url=base_url,
             config=config,
             default_next_url=default_next_url,
-            hooks=HookRegistry(),
             normalize_email=normalize_email,
             oauth_server=oauth_server,
             password_hasher=password_hasher,
@@ -265,10 +248,6 @@ class CrossAuth:
         resolution = context.resolve_current_session(request, load_user=True)
         return None if resolution is None else resolution.user
 
-    def _resolve_user(self, request: FastAPIRequest) -> User | None:
-        async_request = AsyncHTTPRequest.from_fastapi(request)
-        return self._context.get_user_from_request(make_http_request(async_request))
-
     def get_current_user(self, request: FastAPIRequest) -> User | None:
         """Resolve the current user from the request's session.
 
@@ -286,7 +265,7 @@ class CrossAuth:
             # callback runs, even when the callback uses another
             # authentication mechanism.
             self._queue_session_refresh(request)
-            return self._resolve_user(request)
+            return self._context.get_user_from_request(make_http_request(request))
 
         if self._context.session_storage is None:
             return None
@@ -306,9 +285,8 @@ class CrossAuth:
         self, request: FastAPIRequest, *, load_user: bool
     ) -> ResolvedSession | None:
         self._require_session_storage()
-        async_request = AsyncHTTPRequest.from_fastapi(request)
         resolution = self._context.resolve_current_session(
-            make_http_request(async_request), load_user=load_user
+            make_http_request(request), load_user=load_user
         )
         if resolution is None:
             return None
@@ -365,10 +343,10 @@ class CrossAuth:
         if session_storage is None:
             return
         resolved = resolve_config(self._context.session_config)
-        records_activity = resolved.get("activity_interval") is not None and isinstance(
+        records_activity = resolved["activity_interval"] is not None and isinstance(
             session_storage, SessionActivityStorage
         )
-        if resolved.get("update_age") is None and not records_activity:
+        if resolved["update_age"] is None and not records_activity:
             return
         self.get_current_session(request)
 
@@ -454,9 +432,10 @@ class CrossAuth:
         The accounts storage must have a ``set_password`` method, as the SQLModel
         one does; with another, this raises ``TypeError``. The user is the one
         the request's session signs in, as for ``require_current_user``;
-        without one this raises ``unauthorized`` (401). ``current_password`` must match the user's password, and is
-        ``None`` only for a user without one, who sets a first password.
-        Otherwise this raises ``invalid_password`` (400) and changes nothing.
+        without one this raises ``unauthorized`` (401). ``current_password``
+        must match the user's password, and is ``None`` only for a user without
+        one, who sets a first password. Otherwise this raises
+        ``invalid_password`` (400) and changes nothing.
         The accounts storage hashes ``new_password`` with ``password_hasher``
         and stores it. What the hasher raises propagates and changes nothing:
         the default bcrypt hasher refuses a password over 72 bytes with
@@ -516,7 +495,7 @@ class CrossAuth:
                 keep_session_id=current.record.id,
                 hooks=self._context.hooks,
                 session_storage=session_storage,
-                request=make_http_request(AsyncHTTPRequest.from_fastapi(request)),
+                request=make_http_request(request),
                 mfa=self._context.mfa,
             )
         return updated
@@ -900,12 +879,12 @@ class CrossAuth:
         max_age: int | None,
         metadata: SessionMetadata | None,
     ) -> MFARequired:
-        return require_mfa(self._context).start_challenge(
+        return flow.require_mfa(self._context).start_challenge(
             required, kind="bearer", data={"max_age": max_age, "metadata": metadata}
         )
 
     def _mfa_session(self, request: FastAPIRequest) -> MFASession:
-        require_mfa(self._context)
+        flow.require_mfa(self._context)
         current = self._resolve_session(request, load_user=True)
         if current is None or current.user is None:
             raise CrossAuthException("unauthorized", "Not logged in", status_code=401)
@@ -919,11 +898,11 @@ class CrossAuth:
 
     def get_mfa_status(self, request: FastAPIRequest) -> MFAStatus:
         """The signed-in user's factors and how many recovery codes are left."""
-        return _get_mfa_status(self._context, self._mfa_session(request))
+        return flow.get_status(self._context, self._mfa_session(request))
 
     def get_mfa_status_for(self, user_id: Any) -> MFAStatus:
         """``get_mfa_status`` for any user, such as inside ``requires_mfa``."""
-        return require_mfa(self._context).status(user_id)
+        return flow.require_mfa(self._context).status(user_id)
 
     def reauthenticate(
         self,
@@ -940,7 +919,7 @@ class CrossAuth:
         too, so a user who has just signed in need not call this, except in a
         device login's session, whose sign-in proved nothing.
         """
-        return _reauthenticate(
+        return flow.reauthenticate(
             self._context,
             self._mfa_session(request),
             password=password,
@@ -958,9 +937,9 @@ class CrossAuth:
         ``enrollment_required`` says the user must set up an authenticator to
         finish; ``enrolled``, that they have, and the sign-in takes no code.
         """
-        mfa = require_mfa(self._context)
+        mfa = flow.require_mfa(self._context)
         token = challenge or request.cookies.get(mfa.challenge_cookie)
-        return _get_pending_mfa(self._context, token)
+        return flow.get_pending_mfa(self._context, token)
 
     def start_totp_enrollment(
         self,
@@ -980,8 +959,8 @@ class CrossAuth:
         for the session, and only a verified email is needed.
         """
         if challenge is not None:
-            return _start_challenge_enrollment(self._context, challenge, name=name)
-        return _start_totp_enrollment(
+            return flow.start_challenge_enrollment(self._context, challenge, name=name)
+        return flow.start_totp_enrollment(
             self._context, self._mfa_session(request), name=name
         )
 
@@ -1007,23 +986,21 @@ class CrossAuth:
         revoked now. Show the recovery codes, then finish the sign-in with
         ``complete_mfa_login`` or ``verify_mfa`` without a code.
         """
-        from ._mfa_flow import CrossAuthSessions
-
-        http_request = make_http_request(AsyncHTTPRequest.from_fastapi(request))
+        http_request = make_http_request(request)
         if challenge is not None:
-            return _confirm_challenge_enrollment(
+            return flow.confirm_challenge_enrollment(
                 http_request,
                 self._context,
-                CrossAuthSessions(),
+                flow.CrossAuthSessions(),
                 challenge,
                 enrollment_id=enrollment_id,
                 code=code,
                 revoke_other_sessions=revoke_other_sessions,
             )
-        return _confirm_totp_enrollment(
+        return flow.confirm_totp_enrollment(
             http_request,
             self._context,
-            CrossAuthSessions(),
+            flow.CrossAuthSessions(),
             self._mfa_session(request),
             enrollment_id=enrollment_id,
             code=code,
@@ -1032,14 +1009,16 @@ class CrossAuth:
 
     def regenerate_recovery_codes(self, request: FastAPIRequest) -> list[str]:
         """Replace the signed-in user's recovery codes and return the new ones."""
-        return _regenerate_recovery_codes(self._context, self._mfa_session(request))
+        return flow.regenerate_recovery_codes(self._context, self._mfa_session(request))
 
     def remove_mfa_factor(self, request: FastAPIRequest, factor_id: str) -> MFAStatus:
         """Remove one of the signed-in user's factors.
 
         Removing the last one also deletes the recovery codes: 2FA is off.
         """
-        return _remove_mfa_factor(self._context, self._mfa_session(request), factor_id)
+        return flow.remove_mfa_factor(
+            self._context, self._mfa_session(request), factor_id
+        )
 
     def complete_mfa_login(
         self,
@@ -1058,8 +1037,8 @@ class CrossAuth:
         authenticator (``confirm_totp_enrollment(challenge=...)``) takes
         neither.
         """
-        finished = finish_challenge(
-            make_http_request(AsyncHTTPRequest.from_fastapi(request)),
+        finished = flow.finish_challenge(
+            make_http_request(request),
             self._context,
             challenge,
             kinds=("cookie", "browser"),
@@ -1082,7 +1061,7 @@ class CrossAuth:
 
         A sign-in that set up its authenticator takes no code.
         """
-        finished = finish_challenge(
+        finished = flow.finish_challenge(
             HTTPRequest.from_form_data({}),
             self._context,
             challenge,
@@ -1201,7 +1180,7 @@ class CrossAuth:
                 mfa=self._context.mfa,
             )
         except MFARequired as required:
-            mfa = require_mfa(self._context)
+            mfa = flow.require_mfa(self._context)
             raise mfa.start_challenge(
                 required, kind="cookie", data={"metadata": metadata, "next_url": None}
             ) from None
@@ -1221,7 +1200,7 @@ class CrossAuth:
         revokes every session of the session's user (log out everywhere).
         """
         hook_response = logout_session(
-            make_http_request(AsyncHTTPRequest.from_fastapi(request)),
+            make_http_request(request),
             response=self._make_hook_response(response),
             hooks=self._context.hooks,
             session_storage=self._require_session_storage(),

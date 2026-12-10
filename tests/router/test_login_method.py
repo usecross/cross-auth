@@ -19,9 +19,8 @@ from fastapi import FastAPI
 from fastapi import Response as FastAPIResponse
 from fastapi.testclient import TestClient
 
+from cross_auth import SecondaryStorage, TokenIssueRequest
 from cross_auth._issuer import AuthorizationCodeGrantData
-from cross_auth._storage import SecondaryStorage
-from cross_auth._tokens import TokenIssueRequest
 from cross_auth.exceptions import CrossAuthException
 from cross_auth.fastapi import CrossAuth
 from cross_auth.hooks import AfterLoginEvent, BeforeLoginEvent

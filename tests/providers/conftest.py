@@ -13,9 +13,6 @@ class TestOAuth2Provider(OAuth2Provider):
     scopes = ["openid", "email", "profile"]
     supports_pkce = True
 
-    def _generate_code(self) -> str:
-        return "a-totally-valid-code"
-
 
 @pytest.fixture
 def oauth_provider() -> TestOAuth2Provider:

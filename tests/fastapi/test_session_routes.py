@@ -7,9 +7,8 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 from sqlmodel import Session
 
-from cross_auth import AccountsStorage, SecondaryStorage, SessionStorage
+from cross_auth import AccountsStorage, SecondaryStorage, SessionRecord, SessionStorage
 from cross_auth._session import create_session, get_session
-from cross_auth._storage import SessionRecord
 from cross_auth.fastapi import CrossAuth
 
 from ..conftest import MemoryAccountsStorage

@@ -94,14 +94,20 @@ dot-aliases).
 ```python
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 app = FastAPI()
 app.include_router(auth.router)
 
 
+class LoginForm(BaseModel):
+    email: str
+    password: str
+
+
 @app.post("/login")
-def login(email: str, password: str):
-    user = auth.authenticate(email, password)
+def login(form: LoginForm):
+    user = auth.authenticate(form.email, form.password)
     if user is None:
         return JSONResponse({"error": "Invalid credentials"}, status_code=401)
 

@@ -9,33 +9,23 @@ import pytest
 import respx
 from fastapi.testclient import TestClient
 
-from cross_auth import OAuthServer
+from cross_auth import OAuthServer, SecondaryStorage
 from cross_auth._auth_flow import logger as auth_flow_logger
 from cross_auth._issuer import AuthorizationCodeGrantData
-from cross_auth._storage import SecondaryStorage
 from cross_auth.social_providers.oauth import logger as oauth_provider_logger
 
 from .conftest import (
+    AUTHZ_PARAMS,
     load_auth_request,
     mock_token_and_userinfo,
     start_provider_auth,
 )
 
 
-_AUTHZ_PARAMS = {
-    "client_id": "app-client",
-    "redirect_uri": "http://client.example/cb",
-    "state": "client-csrf-state",
-    "response_type": "code",
-    "code_challenge": "client-challenge",
-    "code_challenge_method": "S256",
-}
-
-
 def test_authorize_stores_client_params(
     client: TestClient, secondary_storage: SecondaryStorage
 ):
-    _, state = start_provider_auth(client, "/fake/authorize", params=_AUTHZ_PARAMS)
+    _, state = start_provider_auth(client, "/fake/authorize", params=AUTHZ_PARAMS)
     req = load_auth_request(secondary_storage, state)
     assert req.flow == "token"
     assert req.client_id == "app-client"
@@ -52,14 +42,14 @@ def test_authorize_rejects_missing_redirect_uri(client: TestClient):
 
 
 def test_authorize_rejects_untrusted_redirect_uri(client: TestClient):
-    params = {**_AUTHZ_PARAMS, "redirect_uri": "http://evil.example/cb"}
+    params = {**AUTHZ_PARAMS, "redirect_uri": "http://evil.example/cb"}
     resp = client.get("/fake/authorize", params=params)
     assert resp.status_code == 400
     assert resp.json()["error"] == "invalid_redirect_uri"
 
 
 def test_authorize_rejects_missing_code_challenge(client: TestClient):
-    params = {**_AUTHZ_PARAMS}
+    params = {**AUTHZ_PARAMS}
     params.pop("code_challenge")
     resp = client.get("/fake/authorize", params=params)
     assert resp.status_code == 302
@@ -69,7 +59,7 @@ def test_authorize_rejects_missing_code_challenge(client: TestClient):
 
 
 def test_authorize_rejects_unsupported_challenge_method(client: TestClient):
-    params = {**_AUTHZ_PARAMS, "code_challenge_method": "plain"}
+    params = {**AUTHZ_PARAMS, "code_challenge_method": "plain"}
     resp = client.get("/fake/authorize", params=params)
     assert resp.status_code == 302
     assert "error=invalid_request" in resp.headers["location"]
@@ -81,7 +71,7 @@ def test_token_callback_mints_authorization_code_and_redirects(
 ):
     mock_token_and_userinfo(email="bob@example.com", provider_user_id="bob-1")
 
-    _, state = start_provider_auth(client, "/fake/authorize", params=_AUTHZ_PARAMS)
+    _, state = start_provider_auth(client, "/fake/authorize", params=AUTHZ_PARAMS)
 
     resp = client.get(
         "/fake/callback", params={"code": "provider-code", "state": state}
@@ -108,7 +98,7 @@ def test_token_callback_mints_authorization_code_and_redirects(
 
 @respx.mock
 def test_token_callback_reports_provider_error_to_client(client: TestClient, caplog):
-    _, state = start_provider_auth(client, "/fake/authorize", params=_AUTHZ_PARAMS)
+    _, state = start_provider_auth(client, "/fake/authorize", params=AUTHZ_PARAMS)
 
     # Simulate the provider bouncing us back with an error.
     mock_token_and_userinfo()  # not used, but keeps respx happy
@@ -147,7 +137,7 @@ def test_token_callback_reports_expired_provider_code_to_client(
             },
         )
     )
-    _, state = start_provider_auth(client, "/fake/authorize", params=_AUTHZ_PARAMS)
+    _, state = start_provider_auth(client, "/fake/authorize", params=AUTHZ_PARAMS)
 
     with caplog.at_level(logging.INFO, logger=oauth_provider_logger.name):
         resp = client.get(
@@ -176,7 +166,7 @@ def test_token_callback_reports_expired_provider_code_to_client(
 
 @respx.mock
 def test_token_callback_logs_unexpected_provider_error(client: TestClient, caplog):
-    _, state = start_provider_auth(client, "/fake/authorize", params=_AUTHZ_PARAMS)
+    _, state = start_provider_auth(client, "/fake/authorize", params=AUTHZ_PARAMS)
 
     mock_token_and_userinfo()  # not used, but keeps respx happy
     with caplog.at_level(logging.ERROR, logger=auth_flow_logger.name):
@@ -196,7 +186,7 @@ def test_token_callback_logs_unexpected_provider_error(client: TestClient, caplo
 def test_token_callback_no_code_redirects_client_with_error(
     client: TestClient,
 ):
-    _, state = start_provider_auth(client, "/fake/authorize", params=_AUTHZ_PARAMS)
+    _, state = start_provider_auth(client, "/fake/authorize", params=AUTHZ_PARAMS)
     resp = client.get("/fake/callback", params={"state": state})
     # Missing code → client redirect with error_description, preserving state
     assert resp.status_code == 302
@@ -216,7 +206,7 @@ def test_token_flow_account_not_linked_when_email_conflicts(
         email="test@example.com", provider_user_id="new-provider-id"
     )
 
-    _, state = start_provider_auth(client, "/fake/authorize", params=_AUTHZ_PARAMS)
+    _, state = start_provider_auth(client, "/fake/authorize", params=AUTHZ_PARAMS)
     resp = client.get(
         "/fake/callback", params={"code": "provider-code", "state": state}
     )
@@ -228,8 +218,8 @@ def test_token_flow_account_not_linked_when_email_conflicts(
 def test_pending_callback_cannot_redirect_after_registration_is_removed(
     auth, client, provider_error
 ):
-    _, state = start_provider_auth(client, "/fake/authorize", params=_AUTHZ_PARAMS)
-    auth._router.context.oauth_server = OAuthServer()
+    _, state = start_provider_auth(client, "/fake/authorize", params=AUTHZ_PARAMS)
+    auth.router.context.oauth_server = OAuthServer()
     params = {"state": state, "code": "provider-code"}
     if provider_error:
         params["error"] = provider_error

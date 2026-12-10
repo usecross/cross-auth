@@ -43,24 +43,25 @@ class CustomProvider(OAuth2Provider):
         token_response: TokenResponse,
         context: Context,
         extra: dict[str, Any] | None = None,
+        *,
+        provider_data: dict[str, str] | None = None,
     ) -> UserInfo:
-        """Fetch and normalize user info from the provider."""
-        import httpx
-
-        response = httpx.get(
-            self.user_info_endpoint,
-            headers={"Authorization": f"Bearer {token_response.access_token}"},
+        """Fetch the profile and rename the fields that differ."""
+        info = super().fetch_user_info(
+            token_response, context, extra, provider_data=provider_data
         )
-        response.raise_for_status()
-        data = response.json()
 
-        return {
-            "id": str(data["user_id"]),
-            "email": data.get("email"),
-            "email_verified": data.get("email_verified"),
-            # Add any other fields your app needs
-        }
+        # This provider reports email verification as `verified`.
+        info["email_verified"] = info.get("verified")
+
+        return info
 ```
+
+The base `fetch_user_info` requests `user_info_endpoint` with the access token
+and returns the provider's JSON as it is. When the request fails it raises
+`OAuth2Exception`, which the callback reports as an OAuth error. Cross Auth
+reads `id`, `email` and `email_verified` from the result, so a provider that
+already uses those names needs no override.
 
 Report `email_verified` as the provider states it: `True`, `False`, or `None`
 when it does not say. Linking a sign-in to an existing user by email requires
@@ -77,12 +78,10 @@ when it does not say. Linking a sign-in to an existing user by email requires
 | `token_endpoint`         | URL to exchange code for tokens                   |
 | `user_info_endpoint`     | URL to fetch user profile                         |
 | `scopes`                 | List of OAuth scopes to request                   |
+| `supports_pkce`          | Whether to use PKCE with the provider             |
 
-### Optional Attributes
-
-| Attribute       | Default | Description                       |
-| --------------- | ------- | --------------------------------- |
-| `supports_pkce` | `False` | Enable PKCE for enhanced security |
+None of these has a default. A provider that leaves one out fails when a flow
+first reads it.
 
 ## OIDC Provider
 
@@ -281,17 +280,22 @@ differently (e.g., POST instead of GET):
 
 ```python
 from cross_auth import CallbackData
-from cross_web import AsyncHTTPRequest
+from cross_web import HTTPRequest
 
 
-async def extract_callback_params(self, request: AsyncHTTPRequest) -> CallbackData:
+def extract_callback_params(self, request: HTTPRequest) -> CallbackData:
     # Example: Extract from POST form data
-    form_data = await request.get_form_data()
+    form = request.post_data
+
+    def field(key: str) -> str | None:
+        value = form.get(key)
+        return value.decode() if isinstance(value, bytes) else value
+
     return CallbackData(
-        code=form_data.form.get("code"),
-        state=form_data.form.get("state"),
-        error=form_data.form.get("error"),
-        extra={"custom_field": form_data.form.get("custom")},
+        code=field("code"),
+        state=field("state"),
+        error=field("error"),
+        extra={"custom_field": field("custom")},
     )
 ```
 

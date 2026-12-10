@@ -14,12 +14,7 @@ from django.db import IntegrityError, transaction
 from django.test import override_settings
 from django.utils import timezone
 
-from cross_auth._storage import (
-    AccountsStorage,
-    SecondaryStorage,
-    SocialAccountCreate,
-    User,
-)
+from cross_auth import AccountsStorage, SecondaryStorage, SocialAccountCreate, User
 from cross_auth.django.models import ExpiringValue, SocialAccount
 from cross_auth.django.storage import (
     DjangoAccountsStorage,

@@ -12,8 +12,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from cross_auth import OAuthServer
-from cross_auth._storage import AccountsStorage, SecondaryStorage
+from cross_auth import AccountsStorage, OAuthServer, SecondaryStorage
 from cross_auth.fastapi import CrossAuth
 from cross_auth.router import AuthRouter
 
@@ -114,7 +113,7 @@ def test_disabled_password_grant_is_unsupported_without_side_effects(
 ):
     auth = _auth(secondary_storage, accounts_storage, session_storage, oauth_server)
     for event in ("token.password", "authenticate", "login"):
-        auth._context.hooks.register_before(
+        auth.router.context.hooks.register_before(
             event, lambda _event, name=event: hook_calls.append(name)
         )
 

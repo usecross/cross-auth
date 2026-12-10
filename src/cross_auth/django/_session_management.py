@@ -124,8 +124,6 @@ def end_sessions(sessions: QuerySet[Session], *, at: datetime | None = None) -> 
 
 def _active(session: Session, user: AbstractBaseUser) -> bool:
     """Whether an unexpired session still signs ``user`` in."""
-    if session.revoked_at is not None:
-        return False
     if session.token_hash is not None:
         return True
 

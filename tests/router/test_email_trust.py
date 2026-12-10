@@ -15,7 +15,7 @@ import respx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from cross_auth._config import Config
+from cross_auth import Config
 from cross_auth.social_providers.discord import DiscordProvider
 from cross_auth.social_providers.github import GitHubProvider
 from cross_auth.social_providers.oauth import OAuth2Provider

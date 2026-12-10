@@ -27,14 +27,15 @@ from cross_auth.hooks import (
 )
 from cross_auth.social_providers.github import GitHubProvider
 from cross_auth.social_providers.oauth import OAuth2Exception
-from cross_auth.social_providers.oidc import OIDCProvider
 
-from ..conftest import MemorySessionStorage
-from ..router.test_commit_callbacks import TransactionalAccountsStorage
+from ..conftest import (
+    VALID_TOKEN,
+    MemorySessionStorage,
+    StubOIDCProvider,
+    TransactionalAccountsStorage,
+)
 from ..storage.conftest import make_sqlite_engine
 from ..storage.models import LeanAccountsStore
-
-VALID_TOKEN = "valid-id-token"  # noqa: S105
 
 
 def test_connected_account_cannot_sign_in(
@@ -71,26 +72,6 @@ def test_connected_account_cannot_sign_in(
 
     update.assert_not_called()
     assert not seen_after
-
-
-class StubOIDCProvider(OIDCProvider):
-    """OIDC provider with canned claims; JWT crypto is covered by the
-    provider test suites, this suite covers the sign-in flow around it."""
-
-    id = "stub"
-
-    def __init__(self, claims: dict[str, Any]):
-        super().__init__(client_id="stub-client")
-        self.claims = claims
-        self.validated_tokens: list[str] = []
-
-    def validate_id_token(
-        self, id_token: str, secondary_storage: SecondaryStorage
-    ) -> dict[str, Any]:
-        self.validated_tokens.append(id_token)
-        if id_token != VALID_TOKEN:
-            raise OAuth2Exception(error="invalid_token", error_description="bad token")
-        return dict(self.claims)
 
 
 def _make_auth(

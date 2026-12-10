@@ -252,7 +252,7 @@ def login(request: Request, response: Response, form: LoginForm):
     if user is None:
         raise HTTPException(400)
     try:
-        auth.login(user.id, response=response, login_method="password")
+        auth.login(str(user.id), response=response, login_method="password")
     except MFARequired as required:
         return {
             "mfa_required": True,

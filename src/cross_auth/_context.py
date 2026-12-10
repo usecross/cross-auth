@@ -1,6 +1,5 @@
 from collections.abc import Callable
 from dataclasses import replace
-from typing import TypeVar
 
 from cross_web import HTTPRequest
 
@@ -30,6 +29,7 @@ from ._session import (
 from ._storage import (
     AccountsStorage,
     MFAStorage,
+    ReadSessionStorage,
     SecondaryStorage,
     SessionRecord,
     SessionStorage,
@@ -40,10 +40,15 @@ from ._tokens import IssuedToken, TokenIssueRequest, TokenKind
 from .exceptions import CrossAuthException
 from .hooks import BeforeLoginEvent, HookRegistry
 
-StorageT = TypeVar("StorageT")
-
 
 class Context:
+    """What every flow runs with: the storages, configuration and hooks.
+
+    ``CrossAuth`` and the Django views build one; applications only receive
+    it, in ``OAuth2Provider`` overrides, where they read ``config``,
+    ``normalize_email`` and ``secondary_storage``.
+    """
+
     def __init__(
         self,
         secondary_storage: SecondaryStorage,
@@ -271,7 +276,13 @@ class Context:
                 user_can_authenticate=self.user_can_authenticate,
             )
 
-        reader = _with_read_session(self.accounts_storage, db_session)
+        accounts_storage = self.accounts_storage
+        if not isinstance(accounts_storage, ReadSessionStorage):
+            raise TypeError(
+                f"{type(accounts_storage).__name__} cannot read in a caller's "
+                "database session: it has no with_read_session method"
+            )
+        reader = accounts_storage.with_read_session(db_session)
         if self.user_can_authenticate is None:
             session = get_session(token, session_storage, self.session_config)
         else:
@@ -376,13 +387,3 @@ class Context:
     def is_valid_redirect_uri(self, redirect_uri: str, *, client_id: str) -> bool:
         client = self.get_client(client_id)
         return client is not None and client.check_redirect_uri(redirect_uri)
-
-
-def _with_read_session(storage: StorageT, db_session: object) -> StorageT:
-    with_read_session = getattr(storage, "with_read_session", None)
-    if with_read_session is None:
-        raise TypeError(
-            f"{type(storage).__name__} cannot read in a caller's database session: "
-            "it has no with_read_session method"
-        )
-    return with_read_session(db_session)

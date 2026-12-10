@@ -8,8 +8,8 @@ import pytest
 import time_machine
 from sqlmodel import Field, Session
 
+from cross_auth import SessionStorage
 from cross_auth._session import create_session, get_session
-from cross_auth._storage import SessionStorage
 from cross_auth.storage import InvalidCursorError
 from cross_auth.storage.sqlmodel import SQLModelSession, SQLModelSessionStorage
 

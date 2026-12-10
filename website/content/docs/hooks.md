@@ -43,10 +43,8 @@ queue, or observability code.
   mutable event fields documented below.
 - Use `after` hooks for post-success work such as audit logs, metrics, welcome
   emails, or provisioning records.
-- Session and account hooks (`authenticate`, `login`, `logout`,
-  `session.revoke`, `user.create`, `social_account.create`,
-  `social_account.update`) are synchronous. OAuth and token hooks may be
-  synchronous or asynchronous.
+- Hooks are synchronous functions. Registering an `async def` hook raises
+  `TypeError`, and so does a hook that returns an awaitable when it runs.
 - Hook events use framework-neutral `cross_web` request and response objects at
   the hook boundary.
 - Do not enforce security policy in an `after` hook. If an operation should be
@@ -474,14 +472,14 @@ from cross_auth.hooks import AfterOAuthAuthorizeEvent, BeforeOAuthAuthorizeEvent
 
 
 @auth.before("oauth.authorize")
-async def apply_tenant_login_hint(
+def apply_tenant_login_hint(
     event: BeforeOAuthAuthorizeEvent,
 ) -> BeforeOAuthAuthorizeEvent | None:
     tenant = event.request.query_params.get("tenant")
     if tenant is None:
         return None
 
-    domain = await tenants.primary_email_domain(tenant)
+    domain = tenants.primary_email_domain(tenant)
     if domain is None:
         raise CrossAuthException("access_denied", "Unknown tenant", 400)
 
@@ -489,7 +487,7 @@ async def apply_tenant_login_hint(
 
 
 @auth.after("oauth.authorize")
-async def track_authorize(event: AfterOAuthAuthorizeEvent) -> None:
+def track_authorize(event: AfterOAuthAuthorizeEvent) -> None:
     metrics.increment(
         "oauth.authorize.redirect",
         tags={"provider": event.provider.id, "client_id": event.client_id},
@@ -512,7 +510,7 @@ from cross_auth.hooks import AfterOAuthCallbackEvent, BeforeOAuthCallbackEvent
 
 
 @auth.before("oauth.callback")
-async def require_company_email(
+def require_company_email(
     event: BeforeOAuthCallbackEvent,
 ) -> None:
     email = event.validated_user_info.email
@@ -528,9 +526,9 @@ async def require_company_email(
 
 
 @auth.after("oauth.callback")
-async def provision_new_oauth_user(event: AfterOAuthCallbackEvent) -> None:
+def provision_new_oauth_user(event: AfterOAuthCallbackEvent) -> None:
     if event.created_user is not None:
-        await profiles.create_default_workspace(event.created_user.id)
+        profiles.create_default_workspace(event.created_user.id)
         emails.enqueue_welcome(event.created_user.email)
 
     if event.created_social_account is not None:
@@ -566,7 +564,7 @@ from cross_auth.hooks import AfterOAuthLinkEvent, BeforeOAuthLinkEvent
 
 
 @auth.before("oauth.link")
-async def allow_only_company_users(event: BeforeOAuthLinkEvent) -> None:
+def allow_only_company_users(event: BeforeOAuthLinkEvent) -> None:
     if not event.user.email.endswith("@example.com"):
         raise CrossAuthException(
             "forbidden",
@@ -576,7 +574,7 @@ async def allow_only_company_users(event: BeforeOAuthLinkEvent) -> None:
 
 
 @auth.after("oauth.link")
-async def audit_link_start(event: AfterOAuthLinkEvent) -> None:
+def audit_link_start(event: AfterOAuthLinkEvent) -> None:
     audit_log.record(
         "oauth_link_started",
         user_id=str(event.user.id),
@@ -602,7 +600,7 @@ from cross_auth.hooks import (
 
 
 @auth.before("oauth.finalize_link")
-async def require_same_email_for_link(
+def require_same_email_for_link(
     event: BeforeOAuthFinalizeLinkEvent,
 ) -> BeforeOAuthFinalizeLinkEvent:
     provider_email = event.validated_user_info.email
@@ -617,7 +615,7 @@ async def require_same_email_for_link(
 
 
 @auth.after("oauth.finalize_link")
-async def audit_link_complete(event: AfterOAuthFinalizeLinkEvent) -> None:
+def audit_link_complete(event: AfterOAuthFinalizeLinkEvent) -> None:
     audit_log.record(
         "oauth_link_completed",
         user_id=str(event.user.id),
@@ -652,7 +650,7 @@ from cross_auth.hooks import (
 
 
 @auth.before("oauth.disconnect")
-async def require_disconnect_enabled(event: BeforeOAuthDisconnectEvent) -> None:
+def require_disconnect_enabled(event: BeforeOAuthDisconnectEvent) -> None:
     if event.provider.id == "github" and not settings.ALLOW_GITHUB_DISCONNECT:
         raise CrossAuthException(
             "forbidden",
@@ -662,7 +660,7 @@ async def require_disconnect_enabled(event: BeforeOAuthDisconnectEvent) -> None:
 
 
 @auth.after("oauth.disconnect")
-async def cleanup_provider_state(event: AfterOAuthDisconnectEvent) -> None:
+def cleanup_provider_state(event: AfterOAuthDisconnectEvent) -> None:
     audit_log.record(
         "oauth_disconnected",
         user_id=str(event.user.id),
@@ -689,7 +687,7 @@ from cross_auth.hooks import AfterTokenPasswordEvent, BeforeTokenPasswordEvent
 
 
 @auth.before("token.password")
-async def block_password_grant_for_legacy_spa(
+def block_password_grant_for_legacy_spa(
     event: BeforeTokenPasswordEvent,
 ) -> None:
     if event.client_id == "legacy-spa":
@@ -701,7 +699,7 @@ async def block_password_grant_for_legacy_spa(
 
 
 @auth.after("token.password")
-async def audit_password_grant(event: AfterTokenPasswordEvent) -> None:
+def audit_password_grant(event: AfterTokenPasswordEvent) -> None:
     audit_log.record(
         "password_token_issued",
         client_id=event.client_id,
@@ -725,10 +723,10 @@ from cross_auth.hooks import (
 
 
 @auth.before("token.authorization_code")
-async def enforce_auth_code_token_policy(
+def enforce_auth_code_token_policy(
     event: BeforeTokenAuthorizationCodeEvent,
 ) -> None:
-    if await profiles.is_suspended(event.user_id):
+    if profiles.is_suspended(event.user_id):
         raise CrossAuthException(
             "invalid_grant",
             "User is not allowed to receive tokens",
@@ -745,7 +743,7 @@ async def enforce_auth_code_token_policy(
 
 
 @auth.after("token.authorization_code")
-async def audit_auth_code_grant(
+def audit_auth_code_grant(
     event: AfterTokenAuthorizationCodeEvent,
 ) -> None:
     audit_log.record(

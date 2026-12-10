@@ -1,6 +1,7 @@
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -10,15 +11,14 @@ import bcrypt
 import pytest
 from cross_web import HTTPRequest
 
-from cross_auth._auth_flow import LinkCodeData
-from cross_auth._clients import OAuthClient
-from cross_auth._context import Context
-from cross_auth._issuer import AuthorizationCodeGrantData, Issuer
-from cross_auth._oauth_server import OAuthServer
-from cross_auth._storage import (
+from cross_auth import (
     AccountsStorage,
     CommitCallback,
+    Context,
     DisconnectResult,
+    OAuthClient,
+    OAuthServer,
+    PasswordHasher,
     SecondaryStorage,
     SessionActivityStorage,
     SessionListOrder,
@@ -26,18 +26,22 @@ from cross_auth._storage import (
     SessionStatus,
     SessionStorage,
     SocialAccountCreate,
+    User as StorageUser,
+    User as UserProtocol,
     UserCreate,
     session_status,
 )
-from cross_auth._storage import (
-    User as StorageUser,
-)
-from cross_auth._storage import (
-    User as UserProtocol,
-)
+from cross_auth._issuer import AuthorizationCodeGrantData, Issuer
 from cross_auth.exceptions import CrossAuthException
+from cross_auth.social_providers.oauth import OAuth2Exception
+from cross_auth.social_providers.oidc import OIDCProvider
 
 TEST_PASSWORD = "password123"
+NEW_PASSWORD = "a new password"
+# The only id_token StubOIDCProvider accepts.
+VALID_TOKEN = "valid-id-token"
+# Not the generic refusal's 403, so a response shows whose status it has.
+SUSPENDED = CrossAuthException("account_suspended", "Account suspended", 423)
 
 TEST_CLIENTS = {
     client_id: OAuthClient(
@@ -363,12 +367,6 @@ class MemoryAccountsStorage:
         if self.find_user_by_email(email) is not None:
             raise ValueError("User already exists")
 
-        if email == "not-allowed@example.com":
-            raise CrossAuthException(
-                "email_not_invited",
-                "This email has not yet been invited to join FastAPI Cloud",
-            )
-
         self.last_user_extra_fields = dict(extra_fields or {})
 
         user = User(
@@ -513,8 +511,6 @@ class MemoryAccountsStorage:
             self.last_social_account_extra_fields
         )
 
-        self.data[user_id] = user
-
         return social_account
 
     def update_social_account(
@@ -608,6 +604,105 @@ class MemoryAccountsStorage:
         callback()
 
 
+class PasswordAccountsStorage(MemoryAccountsStorage):
+    """The memory accounts storage, able to store new passwords.
+
+    It records the hasher it hashes each one with.
+    """
+
+    def __init__(self, test_password_hash: str, *, shared_connections: bool = False):
+        super().__init__(test_password_hash, shared_connections=shared_connections)
+        self.hashers: list[PasswordHasher] = []
+
+    def set_password(
+        self, user_id: Any, password: str, *, password_hasher: PasswordHasher
+    ) -> User | None:
+        self.hashers.append(password_hasher)
+        user = self.find_user_by_id(user_id)
+        if user is None:
+            return None
+        user.hashed_password = password_hasher.hash(password)
+        return user
+
+
+class TransactionalAccountsStorage(MemoryAccountsStorage):
+    """Writes inside ``atomic()`` commit, or roll back, with the outermost block."""
+
+    def __init__(self, test_password_hash: str):
+        super().__init__(test_password_hash)
+        self._scopes: list[list[CommitCallback]] = []
+
+    @contextmanager
+    def atomic(self) -> Generator[None, None, None]:
+        snapshot = deepcopy(self.data)
+        self._scopes.append([])
+        try:
+            yield
+        except BaseException:
+            self._scopes.pop()
+            self.data = snapshot
+            raise
+        callbacks = self._scopes.pop()
+        if self._scopes:
+            # Releasing a savepoint hands its callbacks to the enclosing block.
+            self._scopes[-1].extend(callbacks)
+            return
+        for callback in callbacks:
+            callback()
+
+    def on_commit(self, callback: CommitCallback) -> None:
+        if self._scopes:
+            self._scopes[-1].append(callback)
+        else:
+            callback()
+
+
+class StubOIDCProvider(OIDCProvider):
+    """An OIDC provider with canned claims, for the sign-in flow around a token.
+
+    The provider test suites cover the JWT crypto.
+    """
+
+    id = "stub"
+
+    def __init__(self, claims: dict[str, Any]):
+        super().__init__(client_id="stub-client")
+        self.claims = claims
+        self.validated_tokens: list[str] = []
+
+    def validate_id_token(
+        self, id_token: str, secondary_storage: SecondaryStorage
+    ) -> dict[str, Any]:
+        self.validated_tokens.append(id_token)
+        if id_token != VALID_TOKEN:
+            raise OAuth2Exception(error="invalid_token", error_description="bad token")
+        return dict(self.claims)
+
+
+class Rule:
+    """A ``user_can_authenticate`` rule that refuses the user ids in ``refused``.
+
+    It records each user it checks. It refuses with False or, when set, with
+    ``error``: raised, or returned with ``returns``.
+    """
+
+    def __init__(self) -> None:
+        self.refused: set[str] = set()
+        self.error: CrossAuthException | None = None
+        self.returns = False
+        self.checked: list[str] = []
+
+    def __call__(self, user: UserProtocol) -> bool | CrossAuthException:
+        self.checked.append(str(user.id))
+        if str(user.id) not in self.refused:
+            return True
+        if self.error is None:
+            return False
+        if self.returns:
+            return self.error
+        raise self.error
+
+
 @pytest.fixture(scope="session")
 def test_password_hash() -> str:
     # Low cost: tests verify this hash often and only need a valid bcrypt hash.
@@ -660,6 +755,19 @@ def context(
 
 
 @pytest.fixture
+def rule() -> Rule:
+    return Rule()
+
+
+@pytest.fixture(params=["raised", "returned"])
+def own_error_rule(request: pytest.FixtureRequest, rule: Rule) -> Rule:
+    """A rule that refuses with SUSPENDED: raised in one run, returned in the other."""
+    rule.error = SUSPENDED
+    rule.returns = request.param == "returned"
+    return rule
+
+
+@pytest.fixture
 def issuer() -> Issuer:
     return Issuer()
 
@@ -696,27 +804,6 @@ def valid_code(secondary_storage: SecondaryStorage) -> str:
             code_challenge_method="S256",
         ).model_dump_json(),
     )
-    return code
-
-
-@pytest.fixture
-def valid_link_code(secondary_storage: SecondaryStorage) -> str:
-    code = "test"
-
-    secondary_storage.set(
-        f"oauth:link_request:v2:{code}",
-        LinkCodeData(
-            provider_id="test",
-            expires_at=datetime.now(tz=timezone.utc) + timedelta(seconds=10),
-            client_id="test",
-            redirect_uri="http://valid-frontend.com/callback",
-            code_challenge="n4bQgYhMfWWaL-qgxVrQFaO_TxsrC4Is0V1sFbDwCgg",
-            code_challenge_method="S256",
-            user_id="test",
-            provider_code="1234567890",
-        ).model_dump_json(),
-    )
-
     return code
 
 

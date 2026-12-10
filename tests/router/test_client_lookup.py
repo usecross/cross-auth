@@ -10,8 +10,11 @@ from fastapi.testclient import TestClient
 
 from cross_auth import OAuthClient, OAuthServer
 
-from .conftest import mock_token_and_userinfo
-from .test_link_flow import _LINK_CODE_CHALLENGE, _LINK_CODE_VERIFIER
+from .conftest import (
+    LINK_CODE_CHALLENGE,
+    LINK_CODE_VERIFIER,
+    mock_token_and_userinfo,
+)
 
 CLIENT_ID = "dashboard"
 REDIRECT = "https://dashboard.example/callback"
@@ -31,7 +34,7 @@ def _start(client, flow="token", redirect=REDIRECT, client_id=CLIENT_ID):
     parameters = {
         "client_id": client_id,
         "redirect_uri": redirect,
-        "code_challenge": _LINK_CODE_CHALLENGE,
+        "code_challenge": LINK_CODE_CHALLENGE,
         "code_challenge_method": "S256",
     }
     if flow == "link":
@@ -61,7 +64,7 @@ def _redeem(client, callback, boundary, redirect=REDIRECT):
             headers={"Authorization": "Bearer test"},
             json={
                 "link_code": params["link_code"][0],
-                "code_verifier": _LINK_CODE_VERIFIER,
+                "code_verifier": LINK_CODE_VERIFIER,
             },
         )
     return client.post(
@@ -71,7 +74,7 @@ def _redeem(client, callback, boundary, redirect=REDIRECT):
             "client_id": CLIENT_ID,
             "redirect_uri": redirect,
             "code": params["code"][0],
-            "code_verifier": _LINK_CODE_VERIFIER,
+            "code_verifier": LINK_CODE_VERIFIER,
         },
     )
 
@@ -172,7 +175,7 @@ def test_mismatched_client_lookup_result_is_a_configuration_error(build_auth):
     )
 
     with pytest.raises(ValueError, match="client"):
-        auth._router.context.get_client(CLIENT_ID)
+        auth.router.context.get_client(CLIENT_ID)
 
 
 @pytest.mark.parametrize(

@@ -50,23 +50,6 @@ class RedisStorage:
     """
 
     def __init__(self, client: Redis):
-        self._owns_client = False
-        self._set_client(client)
-
-    @classmethod
-    def from_url(cls, url: str, **kwargs: Any) -> Self:
-        """Create storage that owns a synchronous redis-py client.
-
-        ``kwargs`` are passed to ``redis.Redis.from_url``. Call ``close()``
-        during application shutdown to release its connection pool.
-        """
-        from redis import Redis
-
-        storage = cls(Redis.from_url(url, **kwargs))
-        storage._owns_client = True
-        return storage
-
-    def _set_client(self, client: Redis) -> None:
         # A synchronous client's `get` returns a value directly; an async
         # client's does too (it just hands back the coroutine created by its
         # own async execute_command), so `get` itself doesn't look like a
@@ -82,6 +65,20 @@ class RedisStorage:
                 f"unawaited coroutine instead of a value."
             )
         self._client = client
+        self._owns_client = False
+
+    @classmethod
+    def from_url(cls, url: str, **kwargs: Any) -> Self:
+        """Create storage that owns a synchronous redis-py client.
+
+        ``kwargs`` are passed to ``redis.Redis.from_url``. Call ``close()``
+        during application shutdown to release its connection pool.
+        """
+        from redis import Redis
+
+        storage = cls(Redis.from_url(url, **kwargs))
+        storage._owns_client = True
+        return storage
 
     def close(self) -> None:
         """Close the client created by ``from_url``.

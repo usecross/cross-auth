@@ -1,5 +1,5 @@
 """Signals sent around Cross Auth's provider sign-in, linking and disconnecting,
-and around revoking sessions.
+around revoking sessions, and around two-factor authentication.
 
 Connect receivers with ``@receiver`` in a module that your app's
 ``AppConfig.ready()`` imports. Each signal's sender is the user model, and
@@ -22,11 +22,11 @@ and the callback, and as JSON from the token and logout views.
 Signals are sent with ``Signal.send()``: a receiver's exception propagates and
 return values are ignored.
 
-Apart from the session signals, they cover only Cross Auth's provider flows.
-Django emits ``user_logged_in``
-and ``user_logged_out`` through its native login and logout functions, including
-password flows. Provider failures do not emit Django's ``user_login_failed``;
-that signal belongs to failed calls to Django's ``authenticate()``.
+Apart from the session and two-factor signals, they cover only Cross Auth's
+provider flows. Django emits ``user_logged_in`` and ``user_logged_out``
+through its native login and logout functions, including password flows.
+Provider failures do not emit Django's ``user_login_failed``; that signal
+belongs to failed calls to Django's ``authenticate()``.
 """
 
 from django.dispatch import Signal

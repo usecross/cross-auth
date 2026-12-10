@@ -8,13 +8,13 @@ from fastapi.testclient import TestClient
 
 from cross_auth import (
     AccountsStorage,
+    Config,
     OAuth2Provider,
     OAuthServer,
     SecondaryStorage,
     SessionStorage,
     User,
 )
-from cross_auth._config import Config
 from cross_auth._session import create_session, get_session
 from cross_auth.fastapi import CrossAuth
 from cross_auth.router import AuthRouter

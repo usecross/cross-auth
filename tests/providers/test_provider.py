@@ -9,9 +9,8 @@ import respx
 from cross_web import HTTPRequest, TestingHTTPRequestAdapter
 from pydantic import ConfigDict, Field, ValidationError
 
-from cross_auth import TokenResponse
+from cross_auth import Context, TokenResponse
 from cross_auth._auth_flow import handle_callback, start_token_flow
-from cross_auth._context import Context
 from cross_auth.models.oauth_token_response import TokenErrorResponse
 from cross_auth.social_providers.discord import DiscordProvider
 from cross_auth.social_providers.github import GitHubProvider

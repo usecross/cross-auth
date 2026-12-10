@@ -15,7 +15,6 @@ class CrossAuthConfig(AppConfig):
 
         from . import checks  # noqa: F401  # registers system checks
         from .sessions import _start_sign_in
-
         from .mfa import _guard, _update_last_login
 
         user_logged_in.connect(

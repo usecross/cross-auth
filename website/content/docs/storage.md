@@ -894,6 +894,7 @@ class SessionRecord(Protocol):
     user_agent: str | None
     ip: str | None
     login_method: str | None
+    mfa_method: str | None
 
     @property
     def status(self) -> Literal["active", "expired", "revoked"]: ...
@@ -919,6 +920,7 @@ class SessionStorage(Protocol):
         ip: str | None = None,
         last_active_at: AwareDatetime | None = None,
         login_method: str | None = None,
+        mfa_method: str | None = None,
     ) -> SessionRecord: ...
 
     def get(self, *, token_hash: str, now: AwareDatetime) -> SessionRecord | None: ...
@@ -934,7 +936,10 @@ Both storage protocols use `on_commit` as described in
 [Commit callbacks](#commit-callbacks).
 
 Cross-Auth always passes `login_method` to `create`; store it and return it on
-the record (see [Login method](/docs/session-authentication#login-method)).
+the record (see [Login method](/docs/session-authentication#login-method)). It
+passes `mfa_method` only when the sign-in passed a second factor (see
+[two-factor authentication](/docs/two-factor)): store that too, and return
+`None` on the record of a sign-in that needed none.
 
 `refresh` must atomically update only a session whose `revoked_at` is null and
 whose current `expires_at` is at or after the supplied `updated_at`. This

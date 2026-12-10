@@ -9,8 +9,6 @@ from ._types import (
     _ALL_EVENT_NAMES,
     _RETURNABLE_BEFORE_EVENT_NAMES,
     HookEventName,
-    _AfterRuntimeHandler,
-    _BeforeRuntimeHandler,
 )
 
 _EventT = TypeVar("_EventT")
@@ -18,8 +16,8 @@ _EventT = TypeVar("_EventT")
 
 class HookRegistry:
     def __init__(self) -> None:
-        self._before: defaultdict[str, list[_BeforeRuntimeHandler]] = defaultdict(list)
-        self._after: defaultdict[str, list[_AfterRuntimeHandler]] = defaultdict(list)
+        self._before: defaultdict[str, list[Callable[..., object]]] = defaultdict(list)
+        self._after: defaultdict[str, list[Callable[..., object]]] = defaultdict(list)
 
     def register_before(
         self,
@@ -28,7 +26,7 @@ class HookRegistry:
     ) -> None:
         self._validate_event_name(event)
         self._validate_sync_registration(event, handler)
-        self._before[event].append(cast(_BeforeRuntimeHandler, handler))
+        self._before[event].append(handler)
 
     def register_after(
         self,
@@ -37,7 +35,7 @@ class HookRegistry:
     ) -> None:
         self._validate_event_name(event)
         self._validate_sync_registration(event, handler)
-        self._after[event].append(cast(_AfterRuntimeHandler, handler))
+        self._after[event].append(handler)
 
     def run_before(self, event: HookEventName, payload: _EventT) -> _EventT:
         self._validate_event_name(event)

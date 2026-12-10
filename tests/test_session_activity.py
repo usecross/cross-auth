@@ -12,13 +12,8 @@ from cross_web import HTTPRequest, TestingHTTPRequestAdapter
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 
-from cross_auth._session import (
-    SessionConfig,
-    create_session,
-    get_session,
-    resolve_current_session,
-)
-from cross_auth._storage import AccountsStorage, SecondaryStorage
+from cross_auth import AccountsStorage, SecondaryStorage, SessionConfig
+from cross_auth._session import create_session, get_session, resolve_current_session
 from cross_auth.fastapi import CrossAuth
 
 from .conftest import BasicMemorySessionStorage, MemorySessionStorage

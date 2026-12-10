@@ -1,4 +1,5 @@
 from cross_auth._clients import ClientResolver, OAuthClient
+from cross_auth._config import AccountLinkingConfig, Config
 from cross_auth._context import Context
 from cross_auth._email import normalize_email
 from cross_auth._mfa import MFAConfig
@@ -12,6 +13,8 @@ from cross_auth._session import (
     AuthenticatedSession,
     SessionConfig,
     SessionCookieConfig,
+    SessionMetadata,
+    UserCanAuthenticate,
     get_bearer_token,
 )
 from cross_auth._storage import (
@@ -21,7 +24,10 @@ from cross_auth._storage import (
     MFAFactor,
     MFAStorage,
     PasswordHashStorage,
+    PasswordStorage,
+    ReadSessionStorage,
     SecondaryStorage,
+    SessionActivityStorage,
     SessionListOrder,
     SessionListResult,
     SessionRecord,
@@ -66,7 +72,7 @@ from cross_auth.hooks import (
     BeforeTokenPasswordEvent,
     BeforeUserCreateEvent,
 )
-from cross_auth.models.oauth_token_response import TokenResponse
+from cross_auth.models.oauth_token_response import TokenErrorResponse, TokenResponse
 from cross_auth.social_providers.oauth import (
     CallbackData,
     OAuth2Exception,
@@ -74,16 +80,19 @@ from cross_auth.social_providers.oauth import (
     OAuth2TimeoutException,
     TokenExchangeParams,
     UserInfo,
+    ValidatedUserInfo,
 )
 from cross_auth.social_providers.oidc import OIDCProvider
 
 __all__ = [
+    "AccountLinkingConfig",
     "AccountsStorage",
     "AuthenticatedSession",
     "BcryptPasswordHasher",
     "CommitCallback",
     "DisconnectResult",
     "CallbackData",
+    "Config",
     "Context",
     "ClientResolver",
     "OAuthClient",
@@ -127,10 +136,14 @@ __all__ = [
     "OIDCProvider",
     "PasswordHashStorage",
     "PasswordHasher",
+    "PasswordStorage",
+    "ReadSessionStorage",
     "RehashingPasswordHasher",
     "SecondaryStorage",
+    "SessionActivityStorage",
     "SessionConfig",
     "SessionCookieConfig",
+    "SessionMetadata",
     "get_bearer_token",
     "SessionListOrder",
     "SessionListResult",
@@ -141,12 +154,15 @@ __all__ = [
     "SocialAccountCreate",
     "normalize_email",
     "session_status",
+    "TokenErrorResponse",
     "TokenExchangeParams",
     "TokenIssueRequest",
     "TokenIssuer",
     "TokenKind",
     "TokenResponse",
     "User",
+    "UserCanAuthenticate",
     "UserCreate",
     "UserInfo",
+    "ValidatedUserInfo",
 ]

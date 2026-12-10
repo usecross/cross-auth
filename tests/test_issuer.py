@@ -6,11 +6,8 @@ import pytest
 from cross_web import HTTPRequest
 from inline_snapshot import snapshot
 
-from cross_auth import OAuthServer
-from cross_auth._context import Context
+from cross_auth import Context, OAuthServer, SecondaryStorage
 from cross_auth._issuer import AuthorizationCodeGrantData, Issuer
-from cross_auth._password import PasswordHasher, _dummy_hash
-from cross_auth._storage import SecondaryStorage
 from cross_auth.exceptions import CrossAuthException
 from cross_auth.hooks import BeforeTokenPasswordEvent, UserSnapshot
 
@@ -20,6 +17,23 @@ from .conftest import (
     MemorySessionStorage,
     legacy_password_grant,
 )
+
+
+class RecordingHasher:
+    """A password hasher that matches nothing and records what it is asked."""
+
+    def __init__(self) -> None:
+        self.hashes: list[str] = []
+        self.verified: list[tuple[str, str]] = []
+
+    def hash(self, password: str, /) -> str:
+        made = f"recorded-hash-{len(self.hashes)}"
+        self.hashes.append(made)
+        return made
+
+    def verify(self, password: str, hash: str, /) -> bool:
+        self.verified.append((password, hash))
+        return False
 
 
 def test_issuer(issuer: Issuer):
@@ -561,6 +575,8 @@ def test_password_grant_preserves_unknown_hook_error_type(
     context: Context,
 ):
     context.oauth_server = LEGACY_PASSWORD_SERVER
+    hasher = RecordingHasher()
+    context.password_hasher = hasher
     looked_up_user = context.accounts_storage.find_user_by_email("test@example.com")
     assert looked_up_user is not None
 
@@ -573,21 +589,22 @@ def test_password_grant_preserves_unknown_hook_error_type(
         reject_request,
     )
 
-    with mock.patch("cross_auth._issuer._verify_and_upgrade") as verify_password:
-        with legacy_password_grant():
-            response = issuer.token(
-                HTTPRequest.from_form_data(
-                    data={
-                        "grant_type": "password",
-                        "client_id": "test",
-                        "username": "test@example.com",
-                        "password": "password123",
-                    }
-                ),
-                context,
-            )
+    with legacy_password_grant():
+        response = issuer.token(
+            HTTPRequest.from_form_data(
+                data={
+                    "grant_type": "password",
+                    "client_id": "test",
+                    "username": "test@example.com",
+                    "password": "password123",
+                }
+            ),
+            context,
+        )
 
-    verify_password.assert_not_called()
+    # The hook refuses before any password work: no check, no dummy hash.
+    assert hasher.verified == []
+    assert hasher.hashes == []
     assert response.status_code == 400
     assert response.json() == snapshot(
         {
@@ -699,18 +716,11 @@ def test_password_grant_verifies_password_hash_for_unknown_users(
     context: Context,
 ):
     context.oauth_server = LEGACY_PASSWORD_SERVER
+    hasher = RecordingHasher()
+    context.password_hasher = hasher
     existing_user = context.accounts_storage.find_user_by_email("test@example.com")
     assert existing_user is not None
     assert existing_user.hashed_password is not None
-
-    verification_calls: list[tuple[str, str]] = []
-
-    def record_password_verification(
-        password: str, password_hash: str, password_hasher: PasswordHasher
-    ) -> bool:
-        assert password_hasher is context.password_hasher
-        verification_calls.append((password, password_hash))
-        return False
 
     def request_password_token(username: str):
         with legacy_password_grant():
@@ -726,18 +736,16 @@ def test_password_grant_verifies_password_hash_for_unknown_users(
                 context,
             )
 
-    with mock.patch(
-        "cross_auth._password._check_password",
-        side_effect=record_password_verification,
-    ):
-        existing_response = request_password_token("test@example.com")
-        unknown_response = request_password_token("nonexistent@example.com")
+    existing_response = request_password_token("test@example.com")
+    unknown_response = request_password_token("nonexistent@example.com")
 
     assert existing_response.status_code == 400
     assert unknown_response.status_code == 400
-    assert verification_calls == [
+    # The one hash it made is the dummy, verified in the missing user's place.
+    assert len(hasher.hashes) == 1
+    assert hasher.verified == [
         ("wrong_password", existing_user.hashed_password),
-        ("wrong_password", _dummy_hash(context.password_hasher)),
+        ("wrong_password", hasher.hashes[0]),
     ]
 
 

@@ -201,7 +201,7 @@ class DjangoAccountsStorage:
             )
         return self._wrap(matches[0]) if matches else None
 
-    def find_user_by_id(self, id: Any) -> DjangoUser | None:
+    def find_user_by_id(self, id: object) -> DjangoUser | None:
         pk = _coerce_pk(self._user_model, id)
         if pk is _NO_MATCH:
             return None
@@ -213,7 +213,7 @@ class DjangoAccountsStorage:
         *,
         provider: str,
         provider_user_id: str,
-        user_id: Any | None = None,
+        user_id: object | None = None,
         is_login_method: bool | None = None,
     ) -> SocialAccount | None:
         accounts = self._accounts().filter(
@@ -236,13 +236,15 @@ class DjangoAccountsStorage:
             .exists()
         )
 
-    def find_social_account_by_id(self, social_account_id: Any) -> SocialAccount | None:
+    def find_social_account_by_id(
+        self, social_account_id: object
+    ) -> SocialAccount | None:
         pk = _coerce_pk(SocialAccount, social_account_id)
         if pk is _NO_MATCH:
             return None
         return self._accounts().filter(pk=pk).first()
 
-    def list_social_accounts(self, *, user_id: Any) -> list[SocialAccount]:
+    def list_social_accounts(self, *, user_id: object) -> list[SocialAccount]:
         pk = _coerce_pk(self._user_model, user_id)
         if pk is _NO_MATCH:
             return []
@@ -323,7 +325,7 @@ class DjangoAccountsStorage:
     def create_social_account(
         self,
         *,
-        user_id: Any,
+        user_id: object,
         provider: str,
         provider_user_id: str,
         access_token: str | None,
@@ -374,7 +376,7 @@ class DjangoAccountsStorage:
 
     def update_social_account(
         self,
-        social_account_id: Any,
+        social_account_id: object,
         *,
         access_token: str | None,
         refresh_token: str | None,
@@ -389,7 +391,7 @@ class DjangoAccountsStorage:
     ) -> SocialAccount:
         _check_no_extra_fields(extra_fields)
         pk = _coerce_pk(SocialAccount, social_account_id)
-        values: dict[str, Any] = {
+        values: dict[str, object] = {
             "provider_email": provider_email,
             "provider_email_verified": provider_email_verified,
             "updated_at": timezone.now(),
@@ -414,9 +416,9 @@ class DjangoAccountsStorage:
     def disconnect_social_account(
         self,
         *,
-        user_id: Any,
+        user_id: object,
         provider: str,
-        social_account_id: Any,
+        social_account_id: object,
     ) -> DisconnectResult:
         """Remove an owned identity unless it is the user's last way to sign in.
 
@@ -615,6 +617,12 @@ def _public_id(session_id: object) -> uuid.UUID | None:
         return None
 
 
+def _active_at(sessions: QuerySet[Session], at: datetime) -> QuerySet[Session]:
+    # A session is active up to and including its expiry instant, like
+    # cross_auth.session_status.
+    return sessions.filter(revoked_at__isnull=True, expire_date__gte=at)
+
+
 class DjangoSessionStorage:
     """Implements ``cross_auth.SessionStorage`` on ``cross_auth.django.models.Session``.
 
@@ -724,15 +732,7 @@ class DjangoSessionStorage:
         return DjangoSessionRecord(session)
 
     def get(self, *, token_hash: str, now: datetime) -> DjangoSessionRecord | None:
-        session = (
-            self._tokens()
-            # A session is active up to and including its expiry instant,
-            # like cross_auth.session_status.
-            .filter(
-                token_hash=token_hash, revoked_at__isnull=True, expire_date__gte=now
-            )
-            .first()
-        )
+        session = _active_at(self._tokens().filter(token_hash=token_hash), now).first()
         if session is None:
             return None
         if session.ip is not None and not get_settings().session_store_ip:
@@ -781,7 +781,7 @@ class DjangoSessionStorage:
         if status == "revoked":
             sessions = sessions.filter(revoked_at__isnull=False)
         elif status == "active":
-            sessions = sessions.filter(revoked_at__isnull=True, expire_date__gte=now)
+            sessions = _active_at(sessions, now)
         elif status == "expired":
             sessions = sessions.filter(revoked_at__isnull=True, expire_date__lt=now)
 
@@ -825,9 +825,7 @@ class DjangoSessionStorage:
         expires_at: datetime,
         last_active_at: datetime | None = None,
     ) -> DjangoSessionRecord | None:
-        active = self._one_token(session_id).filter(
-            revoked_at__isnull=True, expire_date__gte=updated_at
-        )
+        active = _active_at(self._one_token(session_id), updated_at)
         values: dict[str, object] = {
             "updated_at": updated_at,
             "expire_date": expires_at,
@@ -869,12 +867,8 @@ class DjangoSessionStorage:
                 # Once per interval: when concurrent requests use the session,
                 # the first to commit records the use.
                 recorded = (
-                    self._one_token(session_id)
-                    .filter(
-                        revoked_at__isnull=True,
-                        expire_date__gte=last_active_at,
-                        last_activity__lte=since,
-                    )
+                    _active_at(self._one_token(session_id), last_active_at)
+                    .filter(last_activity__lte=since)
                     .update(last_activity=last_active_at)
                 )
                 session = self._one_token(session_id).first() if recorded else None
@@ -925,9 +919,10 @@ class DjangoMFAStorage:
     It only stores rows: every 2FA rule is core's. The checks that must not
     let two requests both pass (a TOTP step, a recovery code, the failure
     count) are single conditional ``UPDATE`` statements. Every write first
-    locks the user row, as ``DjangoStorage.disconnect_social_account`` does,
-    and only then the factor or code rows, so writes for one user inside an
-    application transaction wait for each other instead of deadlocking.
+    locks the user row, as ``DjangoAccountsStorage.disconnect_social_account``
+    does, and only then the factor or code rows, so writes for one user
+    inside an application transaction wait for each other instead of
+    deadlocking.
     """
 
     def __init__(self) -> None:
@@ -969,13 +964,13 @@ class DjangoMFAStorage:
         )
         return locked > 0
 
-    def list_factors(self, user_id: Any) -> list[MFAFactor]:
+    def list_factors(self, user_id: object) -> list[MFAFactor]:
         return list(self._factors(user_id).order_by("created_at", "id"))
 
     def create_factor(
         self,
         *,
-        user_id: Any,
+        user_id: object,
         type: str,
         name: str | None,
         data: Mapping[str, Any],
@@ -1003,7 +998,7 @@ class DjangoMFAStorage:
                 self._store_codes(user_id, recovery_code_hashes, created_at)
         return factor, existing is None
 
-    def delete_factor(self, *, user_id: Any, factor_id: Any) -> int | None:
+    def delete_factor(self, *, user_id: object, factor_id: object) -> int | None:
         factor_id = _coerce_pk(MFAFactor, factor_id)
         if factor_id is _NO_MATCH:
             return None
@@ -1025,7 +1020,7 @@ class DjangoMFAStorage:
 
     def claim_totp_step(
         self,
-        factor_id: Any,
+        factor_id: object,
         *,
         step: int,
         used_at: datetime,
@@ -1034,7 +1029,7 @@ class DjangoMFAStorage:
         factor_id = _coerce_pk(MFAFactor, factor_id)
         if factor_id is _NO_MATCH:
             return False
-        values: dict[str, Any] = {"last_used_step": step, "last_used_at": used_at}
+        values: dict[str, object] = {"last_used_step": step, "last_used_at": used_at}
         if data is not None:
             values["data"] = dict(data)
         factors = MFAFactor.objects.using(self.alias)
@@ -1061,7 +1056,7 @@ class DjangoMFAStorage:
     # gets the state from before or after, on every row alike. Without a user
     # row there are no factors, and nothing to do.
 
-    def record_failure(self, user_id: Any) -> int:
+    def record_failure(self, user_id: object) -> int:
         factors = self._factors(user_id)
         with transaction.atomic(using=self.alias):
             self._lock_user(user_id)
@@ -1069,21 +1064,21 @@ class DjangoMFAStorage:
             count = factors.values_list("failed_attempts", flat=True).first()
         return count or 0
 
-    def lock(self, user_id: Any, *, until: datetime) -> None:
+    def lock(self, user_id: object, *, until: datetime) -> None:
         with transaction.atomic(using=self.alias):
             self._lock_user(user_id)
             self._factors(user_id).update(failed_attempts=0, locked_until=until)
 
-    def reset_failures(self, user_id: Any) -> None:
+    def reset_failures(self, user_id: object) -> None:
         with transaction.atomic(using=self.alias):
             self._lock_user(user_id)
             self._factors(user_id).update(failed_attempts=0, locked_until=None)
 
-    def count_recovery_codes(self, user_id: Any) -> int:
+    def count_recovery_codes(self, user_id: object) -> int:
         return self._codes(user_id).filter(used_at__isnull=True).count()
 
     def replace_recovery_codes(
-        self, user_id: Any, code_hashes: Sequence[str], *, created_at: datetime
+        self, user_id: object, code_hashes: Sequence[str], *, created_at: datetime
     ) -> bool:
         with transaction.atomic(using=self.alias):
             if not self._lock_user(user_id) or not self._factors(user_id).exists():
@@ -1092,7 +1087,7 @@ class DjangoMFAStorage:
         return True
 
     def _store_codes(
-        self, user_id: Any, code_hashes: Sequence[str], created_at: datetime
+        self, user_id: object, code_hashes: Sequence[str], created_at: datetime
     ) -> None:
         self._codes(user_id).delete()
         RecoveryCode.objects.using(self.alias).bulk_create(
@@ -1101,7 +1096,7 @@ class DjangoMFAStorage:
         )
 
     def use_recovery_code(
-        self, user_id: Any, code_hash: str, *, used_at: datetime
+        self, user_id: object, code_hash: str, *, used_at: datetime
     ) -> bool:
         with transaction.atomic(using=self.alias):
             # The user row before the code's, as in claim_totp_step: replacing

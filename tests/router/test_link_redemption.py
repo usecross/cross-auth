@@ -10,8 +10,12 @@ import time_machine
 
 from cross_auth import OAuthClient, OAuthServer
 
-from .conftest import mock_token_and_userinfo
-from .test_link_flow import _auth_enabled_client, _store_link_code, _LINK_CODE_VERIFIER
+from .conftest import (
+    LINK_CODE_VERIFIER,
+    auth_enabled_client,
+    mock_token_and_userinfo,
+    store_link_code,
+)
 
 NOW = datetime(2026, 9, 17, tzinfo=timezone.utc)
 
@@ -36,8 +40,8 @@ def test_malformed_redemption_does_not_consume_link_code(
 ):
     import json
 
-    code = _store_link_code(secondary_storage)
-    with _auth_enabled_client(build_auth) as client:
+    code = store_link_code(secondary_storage)
+    with auth_enabled_client(build_auth) as client:
         response = client.post(
             "/fake/finalize-link",
             headers={
@@ -55,13 +59,13 @@ def test_malformed_redemption_does_not_consume_link_code(
 @time_machine.travel(NOW, tick=False)
 @respx.mock
 def test_link_code_is_expired_at_exact_deadline(build_auth, secondary_storage):
-    code = _store_link_code(secondary_storage, expires_at=NOW)
+    code = store_link_code(secondary_storage, expires_at=NOW)
 
-    with _auth_enabled_client(build_auth) as client:
+    with auth_enabled_client(build_auth) as client:
         response = client.post(
             "/fake/finalize-link",
             headers={"Authorization": "Bearer test"},
-            json={"link_code": code, "code_verifier": _LINK_CODE_VERIFIER},
+            json={"link_code": code, "code_verifier": LINK_CODE_VERIFIER},
         )
 
     assert response.status_code == 400
@@ -74,20 +78,18 @@ def test_code_expiring_during_redemption_never_reaches_provider(
     build_auth, secondary_storage, fake_provider, monkeypatch
 ):
     with time_machine.travel(NOW, tick=False) as clock:
-        code = _store_link_code(
-            secondary_storage, expires_at=NOW + timedelta(seconds=1)
-        )
+        code = store_link_code(secondary_storage, expires_at=NOW + timedelta(seconds=1))
         monkeypatch.setattr(
             fake_provider,
             "validate_link_data",
             lambda data: clock.shift(timedelta(seconds=2)),
         )
 
-        with _auth_enabled_client(build_auth) as client:
+        with auth_enabled_client(build_auth) as client:
             response = client.post(
                 "/fake/finalize-link",
                 headers={"Authorization": "Bearer test"},
-                json={"link_code": code, "code_verifier": _LINK_CODE_VERIFIER},
+                json={"link_code": code, "code_verifier": LINK_CODE_VERIFIER},
             )
 
     assert response.status_code == 400
@@ -100,18 +102,18 @@ def test_code_expiring_during_redemption_never_reaches_provider(
 def test_invalid_user_and_verifier_leave_code_redeemable(
     build_auth, secondary_storage, accounts_storage
 ):
-    code = _store_link_code(secondary_storage)
+    code = store_link_code(secondary_storage)
     accounts_storage.create_user(
         user_info={"id": "other"}, email="other@example.com", email_verified=True
     )
     mock_token_and_userinfo(email="test@example.com")
 
-    with _auth_enabled_client(build_auth) as client:
+    with auth_enabled_client(build_auth) as client:
         for user, verifier, expected in [
-            ("other", _LINK_CODE_VERIFIER, 403),
+            ("other", LINK_CODE_VERIFIER, 403),
             ("test", "wrong", 400),
-            ("test", _LINK_CODE_VERIFIER, 200),
-            ("test", _LINK_CODE_VERIFIER, 400),
+            ("test", LINK_CODE_VERIFIER, 200),
+            ("test", LINK_CODE_VERIFIER, 400),
         ]:
             response = client.post(
                 "/fake/finalize-link",
@@ -129,7 +131,7 @@ def test_invalid_user_and_verifier_leave_code_redeemable(
 def test_concurrent_redemptions_exchange_provider_code_once(
     build_auth, secondary_storage, accounts_storage, monkeypatch
 ):
-    code = _store_link_code(secondary_storage)
+    code = store_link_code(secondary_storage)
     barrier = Barrier(2)
     lock = Lock()
     original_pop = secondary_storage.pop
@@ -143,11 +145,11 @@ def test_concurrent_redemptions_exchange_provider_code_once(
     mock_token_and_userinfo(email="test@example.com")
 
     def redeem():
-        with _auth_enabled_client(build_auth) as client:
+        with auth_enabled_client(build_auth) as client:
             return client.post(
                 "/fake/finalize-link",
                 headers={"Authorization": "Bearer test"},
-                json={"link_code": code, "code_verifier": _LINK_CODE_VERIFIER},
+                json={"link_code": code, "code_verifier": LINK_CODE_VERIFIER},
             )
 
     with ThreadPoolExecutor(max_workers=2) as executor:
@@ -180,7 +182,7 @@ def test_finalization_rechecks_current_client_registration(
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
-    code = _store_link_code(secondary_storage)
+    code = store_link_code(secondary_storage)
     auth = build_auth(
         config={"account_linking": {"enabled": True}},
         oauth_server=OAuthServer(get_client=registry.get),
@@ -192,7 +194,7 @@ def test_finalization_rechecks_current_client_registration(
         response = client.post(
             "/fake/finalize-link",
             headers={"Authorization": "Bearer test"},
-            json={"link_code": code, "code_verifier": _LINK_CODE_VERIFIER},
+            json={"link_code": code, "code_verifier": LINK_CODE_VERIFIER},
         )
 
     assert response.status_code == 400
@@ -211,7 +213,7 @@ def test_non_utf8_json_is_rejected_without_consuming_link_code(
 
     from cross_auth._auth_flow import finalize_link
 
-    code = _store_link_code(secondary_storage)
+    code = store_link_code(secondary_storage)
     request = HTTPRequest(
         TestingHTTPRequestAdapter(
             headers={"Authorization": "Bearer test"}, body=b"\xff"
