@@ -462,12 +462,12 @@ still work; approve through the methods and issue tokens with a `token_issuer`.
 #### What the grant guarantees
 
 - **The session is created at the poll.** Approving only records the decision.
-  The poll that collects it creates the session through the
-  [`login` hooks](/docs/hooks#login), with `credential="bearer"` and
-  `login_method="device"`, so a `token_issuer` receives
-  `grant_type="device_code"`. The session stores the client's id and name and
-  the device's user agent and address, as other bearer logins do. A request the
-  device stops polling for leaves no session.
+  The poll that collects it runs the [`login` hooks](/docs/hooks#login), with
+  `credential="bearer"` and `login_method="device"`, and creates the session, or
+  calls your `token_issuer` with `grant_type="device_code"` instead. The session
+  stores the client's id and name and the device's user agent and address, as
+  other bearer logins do. A request the device stops polling for leaves no
+  session.
 - **Each step happens once.** Of concurrent approvals and denials, only one
   decides; a deny after an approval, or an approval after a deny, is refused. Of
   concurrent polls, only one gets the token, and later polls get
