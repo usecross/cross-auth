@@ -124,7 +124,7 @@ def _client(
         **config,
     }
     auth = _build_auth(
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         providers=[provider],
@@ -467,7 +467,7 @@ def test_identity_email_the_normalizer_rejects_is_no_match(
         )
     )
     auth = _build_auth(
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         providers=[provider],

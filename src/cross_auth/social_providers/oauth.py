@@ -4,12 +4,12 @@ from typing import TYPE_CHECKING, Any, ClassVar, NotRequired, TypedDict
 from urllib.parse import urlencode
 
 import httpx
-from cross_web import HTTPRequest
+from cross_web import HTTPRequest, Response
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
-from cross_auth.utils._response import Response
 
 from .._context import Context
+from ..exceptions import CrossAuthException
 from ..models.oauth_token_response import (
     TokenErrorResponse,
     TokenResponse,
@@ -78,11 +78,21 @@ class TokenExchangeParams(TypedDict, total=False):
     code_verifier: str
 
 
-class OAuth2Exception(Exception):
+class OAuth2Exception(CrossAuthException):
+    """A step with the provider failed: its callback, the token exchange, the
+    user info or an ``id_token``.
+
+    Its status is 400, as an OAuth error response's is (RFC 6749, section
+    5.2).
+    """
+
+    error_description: str
+
     def __init__(self, error: str, error_description: str):
-        super().__init__(error_description)
-        self.error = error
-        self.error_description = error_description
+        super().__init__(error, error_description, status_code=400)
+        # str() and repr() show the description, not the error code: it is
+        # what a log line or the traceback of an unhandled one needs.
+        self.args = (error_description,)
 
 
 class OAuth2TimeoutException(OAuth2Exception):

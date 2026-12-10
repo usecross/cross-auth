@@ -35,9 +35,9 @@ from ._mfa import (
     MFA,
     Challenge,
     ChallengeKind,
-    MFARequired,
     MFAStatus,
     ReauthenticationRequired,
+    SecondFactorRequired,
     TotpConfirmation,
     TotpEnrollment,
     aware,
@@ -47,7 +47,7 @@ from ._mfa import (
 from ._session import make_session_cookie, request_metadata
 from ._storage import SessionRecord, User
 from ._tokens import TokenIssueRequest
-from .exceptions import CrossAuthException
+from .exceptions import CrossAuthException, MFARequired
 from .hooks import AfterTokenPasswordEvent
 from .utils._response import Response
 
@@ -56,7 +56,7 @@ logger = logging.getLogger(__name__)
 _REAUTH_KEY = "mfa:reauth:{digest}"
 
 # What POST /mfa/verify finishes: the sign-ins a browser waits on. A bearer
-# challenge finishes through verify_mfa, and a password grant's through
+# challenge finishes through complete_mfa_token_login, and a password grant's through
 # /token, where that grant's own checks run.
 VERIFY_ROUTE_KINDS: tuple[ChallengeKind, ...] = (
     "cookie",
@@ -428,7 +428,7 @@ def challenge_cookie(
 def browser_challenge(
     request: HTTPRequest,
     context: Context,
-    required: MFARequired,
+    required: SecondFactorRequired,
     *,
     kind: ChallengeKind,
     data: dict[str, Any],
@@ -446,7 +446,6 @@ def browser_challenge(
             status_code=500,
         )
     started = mfa.start_challenge(required, kind=kind, data=data)
-    assert started.challenge is not None
     return Response.redirect(
         mfa.verify_url,
         cookies=[

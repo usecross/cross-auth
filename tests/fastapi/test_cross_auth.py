@@ -1,6 +1,8 @@
+from datetime import datetime, timezone
 from typing import Annotated
 
 import pytest
+import time_machine
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
@@ -30,7 +32,7 @@ def test_token_only_mode_without_session_storage(
 ):
     auth = CrossAuth(
         providers=[],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
     )
     assert auth.router is not None
@@ -48,7 +50,7 @@ def test_token_endpoint_uses_token_issuer_without_session_storage(
 
     auth = CrossAuth(
         providers=[],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         oauth_server=OAuthServer(token_issuer=issue_token, password_grant=True),
     )
@@ -84,38 +86,12 @@ def test_get_current_session_requires_session_storage(
 ):
     auth = CrossAuth(
         providers=[],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
     )
     request = Request({"type": "http", "method": "GET", "path": "/", "headers": []})
     with pytest.raises(RuntimeError, match="session_storage is required"):
         auth.get_current_session(request)
-
-
-def test_trusted_origins_is_deprecated(
-    secondary_storage: SecondaryStorage,
-    accounts_storage: AccountsStorage,
-):
-    message = "trusted_origins has no effect"
-    with pytest.warns(DeprecationWarning, match=message) as auth_warnings:
-        CrossAuth(
-            providers=[],
-            storage=secondary_storage,
-            accounts_storage=accounts_storage,
-            trusted_origins=[],
-        )
-    with pytest.warns(DeprecationWarning, match=message) as router_warnings:
-        AuthRouter(
-            providers=[],
-            secondary_storage=secondary_storage,
-            accounts_storage=accounts_storage,
-            get_user_from_request=lambda _: None,
-            trusted_origins=[],
-        )
-
-    # Attributed to the caller's code rather than to Cross-Auth.
-    recorded = [*auth_warnings, *router_warnings]
-    assert [warning.filename for warning in recorded] == [__file__, __file__]
 
 
 def _make_auth(
@@ -126,7 +102,7 @@ def _make_auth(
 ) -> CrossAuth:
     return CrossAuth(
         providers=[],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         **kwargs,
@@ -172,6 +148,50 @@ def test_get_current_user_no_cookie(
         resp = client.get("/me")
         assert resp.status_code == 200
         assert resp.json() == {"user": None}
+
+
+def test_get_current_user_invalid_session(
+    secondary_storage: SecondaryStorage,
+    accounts_storage: AccountsStorage,
+    session_storage: SessionStorage,
+):
+    auth = _make_auth(secondary_storage, accounts_storage, session_storage)
+    app = FastAPI()
+
+    @app.get("/me")
+    def me(user: Annotated[User | None, Depends(auth.get_current_user)]):
+        return {"user": None if user is None else user.id}
+
+    with TestClient(app) as client:
+        resp = client.get("/me", cookies={"session_id": "nonexistent"})
+
+    assert resp.status_code == 200
+    assert resp.json() == {"user": None}
+
+
+def test_get_current_user_expired_session(
+    secondary_storage: SecondaryStorage,
+    accounts_storage: AccountsStorage,
+    session_storage: SessionStorage,
+):
+    auth = _make_auth(secondary_storage, accounts_storage, session_storage)
+    app = FastAPI()
+
+    @app.get("/me")
+    def me(user: Annotated[User | None, Depends(auth.get_current_user)]):
+        return {"user": None if user is None else user.id}
+
+    session_id, _ = create_session("test", session_storage, max_age=1)
+
+    with TestClient(app) as client:
+        assert client.get("/me", cookies={"session_id": session_id}).json() == {
+            "user": "test"
+        }
+        with time_machine.travel(datetime(2099, 1, 1, tzinfo=timezone.utc)):
+            resp = client.get("/me", cookies={"session_id": session_id})
+
+    assert resp.status_code == 200
+    assert resp.json() == {"user": None}
 
 
 def test_require_current_user(
@@ -724,7 +744,7 @@ def test_custom_user_resolver_reaches_router_and_facade(
 
     auth = CrossAuth(
         providers=[GitHubProvider(client_id="id", client_secret="secret")],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         get_user_from_request=None if replace_resolver else resolver,
@@ -781,7 +801,7 @@ def test_direct_router_matches_cross_auth_router(
     )
     facade = CrossAuth(
         providers=providers,
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         config=config,

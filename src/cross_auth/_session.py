@@ -437,21 +437,6 @@ def get_user_session(
     return session
 
 
-def delete_session(
-    session_token: str,
-    storage: SessionStorage,
-    config: SessionConfig | None = None,
-) -> None:
-    resolved = resolve_config(config)
-    now = datetime.now(tz=timezone.utc)
-    session = storage.get(
-        token_hash=hash_session_token(session_token, resolved["token_hasher"]),
-        now=now,
-    )
-    if session is not None:
-        storage.revoke(session.id, revoked_at=now)
-
-
 def _build_cookie(
     value: str,
     max_age: int,
@@ -484,30 +469,6 @@ def make_clear_cookie(
     return _build_cookie("", 0, resolve_config(config))
 
 
-def get_current_user(
-    request: HTTPRequest,
-    storage: SessionStorage,
-    accounts_storage: AccountsStorage,
-    config: SessionConfig | None = None,
-    *,
-    user_can_authenticate: UserCanAuthenticate | None = None,
-) -> User | None:
-    """Return the user of the request's session, or ``None``.
-
-    A session whose user is not found, or refused by ``user_can_authenticate``
-    with False or a returned ``CrossAuthException``, counts as no session; a
-    ``CrossAuthException`` it raises propagates.
-    """
-    resolution = resolve_current_session(
-        request,
-        storage,
-        config,
-        accounts_storage=accounts_storage,
-        user_can_authenticate=user_can_authenticate,
-    )
-    return None if resolution is None else resolution.user
-
-
 @dataclass(frozen=True)
 class ResolvedSession:
     record: SessionRecord
@@ -529,10 +490,10 @@ def resolve_current_session(
 ) -> ResolvedSession | None:
     """Resolve the request's session, preferring the cookie over a bearer token.
 
-    Unlike ``get_current_session`` this also reports the transport the token
-    arrived on and whether the record was just refreshed, so a response-aware
-    caller can roll the session cookie forward. Set ``refresh=False`` when
-    resolving a session for logout so it is not extended before revocation.
+    Reports the transport the token arrived on and whether the record was
+    just refreshed, so a response-aware caller can roll the session cookie
+    forward. Set ``refresh=False`` when resolving a session for logout so it
+    is not extended before revocation.
 
     With ``accounts_storage`` it also loads the session's user, before any
     refresh: if the user is not found, or refused by ``user_can_authenticate``
@@ -568,15 +529,6 @@ def resolve_current_session(
             return ResolvedSession(record, token, source, refreshed, user)
 
     return None
-
-
-def get_current_session(
-    request: HTTPRequest,
-    storage: SessionStorage,
-    config: SessionConfig | None = None,
-) -> SessionRecord | None:
-    resolution = resolve_current_session(request, storage, config)
-    return resolution.record if resolution is not None else None
 
 
 def get_bearer_token(request: HTTPRequest) -> str | None:

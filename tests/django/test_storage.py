@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import io
 import uuid
+from collections.abc import Callable
 from datetime import timedelta
+from typing import Any
 
 import pytest
 import time_machine
@@ -10,7 +12,7 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ImproperlyConfigured
 from django.core.management import call_command
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connections, transaction
 from django.test import override_settings
 from django.utils import timezone
 
@@ -560,6 +562,36 @@ class TestSecondaryStorage:
         secondary.delete("key")
         assert secondary.get("key") is None
         secondary.delete("key")
+
+    def test_set_overwrites_a_key_another_writer_inserted_first(
+        self, secondary: DjangoSecondaryStorage
+    ) -> None:
+        """Of two first writes of a key, the one that loses the insert still
+        stores its value, as the later of two sets does."""
+        values = ExpiringValue.objects.using(secondary.alias)
+        inserted = False
+
+        def insert_after_the_update(
+            execute: Callable[..., Any],
+            sql: str,
+            params: Any,
+            many: bool,
+            context: dict[str, Any],
+        ) -> Any:
+            nonlocal inserted
+            result = execute(sql, params, many, context)
+            if not inserted and sql.lstrip().upper().startswith("UPDATE "):
+                inserted = True
+                values.create(key="state", value="theirs")
+            return result
+
+        with connections[secondary.alias].execute_wrapper(insert_after_the_update):
+            secondary.set("state", "ours", ttl=60)
+
+        assert inserted
+        row = values.get(key="state")
+        assert row.value == "ours"
+        assert row.expires_at is not None
 
     def test_values_expire(self, secondary: DjangoSecondaryStorage) -> None:
         with time_machine.travel(timezone.now(), tick=False) as clock:

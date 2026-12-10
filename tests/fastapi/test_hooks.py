@@ -80,7 +80,7 @@ def _make_auth(
         config = {"session": {"cookies": {"auth": True}}}
     return CrossAuth(
         providers=providers if providers is not None else [],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         get_user_from_request=get_user_from_request,

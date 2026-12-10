@@ -20,14 +20,10 @@ from cross_auth import (
     OAuthClient,
     OAuthServer,
     SecondaryStorage,
-    SessionConfig,
 )
 from cross_auth._issuer import AuthorizationCodeGrantData, Issuer
 from cross_auth._session import (
     create_session,
-    delete_session,
-    get_current_session,
-    get_current_user,
     get_session,
     hash_session_token,
 )
@@ -67,7 +63,7 @@ def _make_auth(
 ) -> CrossAuth:
     return CrossAuth(
         providers=[],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         config=config,
@@ -121,7 +117,7 @@ def test_lookup_rejects_expired_and_revoked_sessions_without_deleting_records(
     assert session_storage.get_any(expired_record.id) is expired_record
 
     with time_machine.travel(NOW + timedelta(seconds=3), tick=False):
-        delete_session(revoked_token, session_storage)
+        session_storage.revoke(revoked_record.id, revoked_at=NOW + timedelta(seconds=3))
         assert get_session(revoked_token, session_storage) is None
 
     assert session_storage.get_any(revoked_record.id) is revoked_record
@@ -130,36 +126,45 @@ def test_lookup_rejects_expired_and_revoked_sessions_without_deleting_records(
 
 @time_machine.travel(NOW, tick=False)
 def test_get_current_user_resolves_cookie_then_bearer_and_refreshes(
+    secondary_storage: SecondaryStorage,
     accounts_storage: AccountsStorage,
     session_storage: MemorySessionStorage,
 ):
-    config: SessionConfig = {"max_age": 60, "update_age": 10}
+    auth = _make_auth(
+        secondary_storage=secondary_storage,
+        accounts_storage=accounts_storage,
+        session_storage=session_storage,
+        config={
+            "session": {
+                "max_age": 60,
+                "update_age": 10,
+                "cookies": {"secure": False},
+            }
+        },
+    )
+    app = _sliding_app(auth)
+
+    @app.get("/session")
+    def current_session(request: Request) -> dict[str, Any]:
+        current = auth.get_current_session(request)
+        return {"session": None if current is None else current.id}
 
     cookie_token, cookie_record = create_session("test", session_storage, max_age=60)
     bearer_token, bearer_record = create_session("test", session_storage, max_age=60)
 
-    cookie_request = _request(cookies={"session_id": cookie_token})
-    bearer_request = _request(headers={"Authorization": f"Bearer {bearer_token}"})
-
+    # A client each: the first keeps the cookie the refresh rolls, and a
+    # cookie precedes a bearer token.
     with time_machine.travel(NOW + timedelta(seconds=11), tick=False):
-        user = get_current_user(
-            cookie_request,
-            session_storage,
-            accounts_storage,
-            config,
-        )
-        current_session = get_current_session(
-            bearer_request,
-            session_storage,
-            config,
+        by_cookie = TestClient(app).get("/me", cookies={"session_id": cookie_token})
+        by_bearer = TestClient(app).get(
+            "/session", headers={"Authorization": f"Bearer {bearer_token}"}
         )
 
-    assert user is not None
-    assert user.id == "test"
+    assert by_cookie.json() == {"user": "test"}
     assert cookie_record.updated_at == NOW + timedelta(seconds=11)
     assert cookie_record.expires_at == NOW + timedelta(seconds=71)
     assert cookie_record.last_active_at == NOW + timedelta(seconds=11)
-    assert current_session is bearer_record
+    assert by_bearer.json() == {"session": bearer_record.id}
 
 
 @time_machine.travel(NOW, tick=False)
@@ -599,7 +604,7 @@ def test_custom_user_resolver_keeps_implicit_cookie_refresh(
 
     auth = CrossAuth(
         providers=[],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         get_user_from_request=custom_resolver,

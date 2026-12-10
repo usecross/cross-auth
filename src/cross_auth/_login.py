@@ -55,8 +55,9 @@ def run_login(
     ``check_user`` refuses a user who may not sign in, before the before
     hooks run; pass ``None`` only when the caller has just checked the user
     it logs in. With ``mfa``, a sign-in that needs a second factor and has
-    not passed one (``event.mfa_method`` is None) raises ``MFARequired``
-    before the hooks run and issues nothing; the caller stores a challenge.
+    not passed one (``event.mfa_method`` is None) raises
+    ``SecondFactorRequired`` before the hooks run and issues nothing; the
+    caller stores a challenge.
     ``issue`` creates the credential from the approved event and returns it
     with the Cross Auth session it created, if any. ``on_commit`` belongs to
     whatever stores the credential and schedules the after hook once it is
@@ -109,9 +110,10 @@ class BrowserLogin(Protocol):
 
         ``login_method`` is the provider's id. ``mfa_method`` is the second
         factor the sign-in already passed; without one, ``run_login`` raises
-        ``MFARequired`` for a user who needs it. Raise ``CrossAuthException`` to
-        refuse a user the framework does not allow to sign in. The callback
-        has already checked the context's ``user_can_authenticate``.
+        ``SecondFactorRequired`` for a user who needs it. Raise
+        ``CrossAuthException`` to refuse a user the framework does not allow
+        to sign in. The callback has already checked the context's
+        ``user_can_authenticate``.
         """
         ...
 

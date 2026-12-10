@@ -85,7 +85,7 @@ def _auth(
 ) -> CrossAuth:
     return CrossAuth(
         providers=[],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         oauth_server=OAuthServer(get_client=TEST_CLIENTS.get, password_grant=True),
@@ -197,7 +197,7 @@ def test_hasher_that_cannot_upgrade_keeps_the_old_hash(
     # The default bcrypt hasher has no verify_and_update.
     auth = CrossAuth(
         providers=[],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
     )

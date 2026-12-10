@@ -21,7 +21,7 @@ from sqlmodel import Session, col, func, select
 
 from cross_auth import SecondaryStorage
 from cross_auth import User as UserProtocol
-from cross_auth._password import hash_password
+from cross_auth._password import DEFAULT_PASSWORD_HASHER
 from cross_auth._session import create_session
 from cross_auth.exceptions import CrossAuthException
 from cross_auth.fastapi import CrossAuth
@@ -80,7 +80,7 @@ def user(engine: Engine, accounts: AccountsStore) -> User:
     with Session(engine) as db:
         row = db.get_one(User, user.id)
         assert row.id is not None
-        row.hashed_password = hash_password(PASSWORD)
+        row.hashed_password = DEFAULT_PASSWORD_HASHER.hash(PASSWORD)
         db.add(row)
         for provider in ("fake", "stub"):
             db.add(
@@ -126,7 +126,7 @@ def _make_auth(
                 {"sub": "stub-user-1", "email": EMAIL, "email_verified": True}
             ),
         ],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts,
         session_storage=sessions,
         config={

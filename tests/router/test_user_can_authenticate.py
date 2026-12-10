@@ -510,7 +510,7 @@ def default_resolver_auth(
 ) -> CrossAuth:
     return CrossAuth(
         providers=[fake_provider],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         oauth_server=APP_OAUTH_SERVER,

@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Any, cast
 
 from cross_web import HTTPRequest
+from cross_web import Response as CrossWebResponse
 from pydantic import BaseModel, ValidationError
 
 from ._accounts import (
@@ -46,10 +47,11 @@ from ._login import (
     logout_session,
     run_now,
 )
+from ._mfa import SecondFactorRequired
 from ._mfa_flow import browser_challenge
 from ._session import request_metadata
 from ._storage import User
-from .exceptions import CrossAuthException, MFARequired
+from .exceptions import CrossAuthException
 from .hooks import (
     AfterOAuthAuthorizeEvent,
     AfterOAuthCallbackEvent,
@@ -445,7 +447,7 @@ def handle_callback(
     *,
     login: BrowserLogin | None = None,
     on_verified: OnVerified | None = None,
-) -> Response:
+) -> CrossWebResponse:
     """GET/POST /{provider}/callback — provider redirects back here.
 
     Looks up the stored AuthRequest by state, then dispatches to the flow-specific
@@ -937,7 +939,7 @@ def _complete_session(
                     mfa=context.mfa,
                 ),
             )
-    except MFARequired as required:
+    except SecondFactorRequired as required:
         # The provider identity is verified and the account committed;
         # the session waits for the second factor.
         response = browser_challenge(
@@ -967,7 +969,7 @@ def _complete_token(
     if context.mfa is not None:
         try:
             context.mfa.check_sign_in(str(user.id), auth_request.provider_id)
-        except MFARequired as required:
+        except SecondFactorRequired as required:
             context.hooks.run_after("oauth.callback", after_event)
             return browser_challenge(
                 request,

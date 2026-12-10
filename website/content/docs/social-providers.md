@@ -37,7 +37,7 @@ auth = CrossAuth(
             client_secret=os.environ["GOOGLE_CLIENT_SECRET"],
         )
     ],
-    storage=secondary_storage,
+    secondary_storage=secondary_storage,
     accounts_storage=accounts_storage,
     session_storage=session_storage,
     config={"session": {"cookies": {"auth": True}}},
@@ -167,6 +167,11 @@ Only OIDC providers issue id_tokens, so this works for Apple and Google (and any
 `invalid_request`. To let a native sign-in attach to an existing account with
 the same email, enable account linking (see above) — otherwise a matching email
 raises `account_not_linked`.
+
+A token that does not verify raises `OAuth2Exception`: `invalid_token`, or
+`temporarily_unavailable` when the provider's signing keys cannot be fetched. It
+is a `CrossAuthException` with status 400, so one handler covers these and every
+other refusal.
 
 ### Nonce handling
 

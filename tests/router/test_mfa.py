@@ -30,6 +30,7 @@ from cross_web import Response as CrossWebResponse
 
 from cross_auth import (
     MFAConfig,
+    OAuth2Provider,
     OAuthClient,
     OAuthServer,
     PasswordHasher,
@@ -46,9 +47,11 @@ from cross_auth.storage.sqlmodel import (
 )
 from tests.conftest import (
     TEST_PASSWORD,
+    VALID_TOKEN,
     MemoryAccountsStorage,
     MemorySessionStorage,
     PasswordAccountsStorage,
+    StubOIDCProvider,
 )
 from tests.conftest import User as MemoryUser
 
@@ -145,16 +148,15 @@ def make_auth(
     secondary_storage: Any,
     accounts_storage: MemoryAccountsStorage,
     session_storage: MemorySessionStorage,
-    fake_provider: FakeProvider,
+    fake_provider: OAuth2Provider,
     oauth_server: Any = LEGACY_APP_OAUTH_SERVER,
-    requires_mfa: Callable[[Any, str | None], bool] | None = None,
     user_can_authenticate: Callable[[Any], bool | CrossAuthException] | None = None,
     password_hasher: PasswordHasher | None = None,
     **mfa: Any,
 ) -> CrossAuth:
     return CrossAuth(
         providers=[fake_provider],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         config={
@@ -172,7 +174,6 @@ def make_auth(
             session_factory=lambda: Session(engine),
         ),
         oauth_server=oauth_server,
-        requires_mfa=requires_mfa,
         user_can_authenticate=user_can_authenticate,
         password_hasher=password_hasher,
     )
@@ -341,19 +342,19 @@ def test_bearer_login_waits_and_a_code_works_once(
     # The enrollment used this step's code already.
     with pytest.raises(MFARequired) as first:
         auth.issue_session_token("test")
-    assert first.value.challenge is not None
     with pytest.raises(CrossAuthException) as replayed:
-        auth.verify_mfa(first.value.challenge, code=code_now(secret))
+        auth.complete_mfa_token_login(first.value.challenge, code=code_now(secret))
     assert replayed.value.error == "invalid_code"
 
-    token, record = auth.verify_mfa(first.value.challenge, code=code_now(secret, 1))
+    token, record = auth.complete_mfa_token_login(
+        first.value.challenge, code=code_now(secret, 1)
+    )
     assert token and record.mfa_method == "totp"
 
     with pytest.raises(MFARequired) as second:
         auth.issue_session_token("test")
-    assert second.value.challenge is not None
     with pytest.raises(CrossAuthException):
-        auth.verify_mfa(second.value.challenge, code=code_now(secret, 1))
+        auth.complete_mfa_token_login(second.value.challenge, code=code_now(secret, 1))
 
 
 def test_recovery_codes_work_once(
@@ -362,16 +363,16 @@ def test_recovery_codes_work_once(
     _, codes = enrolled
     with pytest.raises(MFARequired) as first:
         auth.issue_session_token("test")
-    assert first.value.challenge is not None
-    _, record = auth.verify_mfa(first.value.challenge, recovery_code=codes[0].upper())
+    _, record = auth.complete_mfa_token_login(
+        first.value.challenge, recovery_code=codes[0].upper()
+    )
     assert record.mfa_method == "recovery_code"
     assert auth.get_mfa_status_for("test").recovery_codes_remaining == 9
 
     with pytest.raises(MFARequired) as second:
         auth.issue_session_token("test")
-    assert second.value.challenge is not None
     with pytest.raises(CrossAuthException) as used:
-        auth.verify_mfa(second.value.challenge, recovery_code=codes[0])
+        auth.complete_mfa_token_login(second.value.challenge, recovery_code=codes[0])
     assert used.value.error == "invalid_code"
 
 
@@ -382,20 +383,18 @@ def test_a_challenge_ends_after_five_wrong_codes_and_the_account_locks_after_ten
     for _ in range(2):
         with pytest.raises(MFARequired) as paused:
             auth.issue_session_token("test")
-        assert paused.value.challenge is not None
         errors = []
         for _ in range(6):
             with pytest.raises(CrossAuthException) as wrong:
-                auth.verify_mfa(paused.value.challenge, code="000000")
+                auth.complete_mfa_token_login(paused.value.challenge, code="000000")
             errors.append(wrong.value.error)
         # The sixth try finds the challenge gone, and does not count.
         assert errors[-1] == "invalid_challenge"
 
     with pytest.raises(MFARequired) as paused:
         auth.issue_session_token("test")
-    assert paused.value.challenge is not None
     with pytest.raises(CrossAuthException) as locked:
-        auth.verify_mfa(paused.value.challenge, code=code_now(secret, 1))
+        auth.complete_mfa_token_login(paused.value.challenge, code=code_now(secret, 1))
     assert (locked.value.error, locked.value.status_code) == ("mfa_locked", 429)
 
 
@@ -444,10 +443,44 @@ def test_password_grant_needs_the_mfa_grant(
     assert event.token_response.access_token == done.json()["access_token"]
 
 
-def _link_identity(accounts_storage: MemoryAccountsStorage) -> None:
+def test_an_id_token_sign_in_waits_for_its_code(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    enrolled: tuple[str, list[str]],
+) -> None:
+    secret, _ = enrolled
+    _link_identity(accounts_storage, provider="stub")
+    native = make_auth(
+        engine,
+        secondary_storage,
+        accounts_storage,
+        session_storage,
+        StubOIDCProvider(
+            {"sub": "fake-user-1", "email": "test@example.com", "email_verified": True}
+        ),
+    )
+    before = len(session_storage.records)
+
+    with pytest.raises(MFARequired) as paused:
+        native.sign_in_with_id_token("stub", VALID_TOKEN)
+
+    assert paused.value.login_method == "stub"
+    assert len(session_storage.records) == before
+    token, record = native.complete_mfa_token_login(
+        paused.value.challenge, code=code_now(secret, 1)
+    )
+    assert token
+    assert (record.login_method, record.mfa_method) == ("stub", "totp")
+
+
+def _link_identity(
+    accounts_storage: MemoryAccountsStorage, provider: str = "fake"
+) -> None:
     accounts_storage.create_social_account(
         user_id="test",
-        provider="fake",
+        provider=provider,
         provider_user_id="fake-user-1",
         access_token=None,
         refresh_token=None,
@@ -610,7 +643,6 @@ def test_a_challenge_is_held_while_its_code_is_checked(
     with pytest.raises(MFARequired) as paused:
         auth.issue_session_token("test")
     challenge = paused.value.challenge
-    assert challenge is not None
     raced: list[str] = []
 
     @auth.after("mfa.verify")
@@ -618,12 +650,12 @@ def test_a_challenge_is_held_while_its_code_is_checked(
         if raced or not event.success:
             return
         try:
-            auth.verify_mfa(challenge, recovery_code=codes[1])
+            auth.complete_mfa_token_login(challenge, recovery_code=codes[1])
             raced.append("passed")
         except CrossAuthException as error:
             raced.append(error.error)
 
-    _, record = auth.verify_mfa(challenge, recovery_code=codes[0])
+    _, record = auth.complete_mfa_token_login(challenge, recovery_code=codes[0])
 
     assert record.mfa_method == "recovery_code"
     assert raced == ["invalid_challenge"]
@@ -636,10 +668,9 @@ def test_codes_with_other_digits_are_wrong_codes(
 ) -> None:
     with pytest.raises(MFARequired) as paused:
         auth.issue_session_token("test")
-    assert paused.value.challenge is not None
     with pytest.raises(CrossAuthException) as wrong:
         # Arabic-Indic digits pass str.isdigit().
-        auth.verify_mfa(paused.value.challenge, code="١٢٣٤٥٦")
+        auth.complete_mfa_token_login(paused.value.challenge, code="١٢٣٤٥٦")
     assert wrong.value.error == "invalid_code"
 
 
@@ -813,16 +844,15 @@ def test_a_wrong_code_just_before_expiry_leaves_the_last_retry(
     with pytest.raises(MFARequired) as paused:
         auth.issue_session_token("test")
     challenge = paused.value.challenge
-    assert challenge is not None
 
     # 0.8 s before the challenge's 300 s run out.
     with time_machine.travel(
         datetime.now(tz=timezone.utc) + timedelta(seconds=299.2), tick=False
     ):
         with pytest.raises(CrossAuthException) as wrong:
-            auth.verify_mfa(challenge, code="000000")
+            auth.complete_mfa_token_login(challenge, code="000000")
         assert wrong.value.error == "invalid_code"
-        _, record = auth.verify_mfa(challenge, code=code_now(secret))
+        _, record = auth.complete_mfa_token_login(challenge, code=code_now(secret))
     assert record.mfa_method == "totp"
 
 
@@ -905,7 +935,6 @@ def _paused(auth: CrossAuth) -> str:
     """Start a bearer sign-in for the test user; return its challenge."""
     with pytest.raises(MFARequired) as paused:
         auth.issue_session_token("test")
-    assert paused.value.challenge is not None
     return paused.value.challenge
 
 
@@ -945,12 +974,11 @@ def test_a_sign_in_started_under_another_spelling_of_the_id_is_revoked_too(
     )
     with pytest.raises(MFARequired) as paused:
         auth.issue_session_token("TEST")
-    assert paused.value.challenge is not None
 
     auth.revoke_all_sessions(user_id="test")
 
     with pytest.raises(CrossAuthException) as revoked:
-        auth.verify_mfa(paused.value.challenge, code=code_now(secret, 1))
+        auth.complete_mfa_token_login(paused.value.challenge, code=code_now(secret, 1))
     assert revoked.value.error == "invalid_challenge"
     assert paused.value.user_id == "test"
 
@@ -964,10 +992,10 @@ def test_a_sign_in_started_after_the_revocation_finishes(
     auth.revoke_all_sessions(user_id="test")
 
     with pytest.raises(CrossAuthException) as revoked:
-        auth.verify_mfa(before, code=code_now(secret, 1))
+        auth.complete_mfa_token_login(before, code=code_now(secret, 1))
     assert revoked.value.error == "invalid_challenge"
     # With the code the revoked sign-in did not spend.
-    _, record = auth.verify_mfa(_paused(auth), code=code_now(secret, 1))
+    _, record = auth.complete_mfa_token_login(_paused(auth), code=code_now(secret, 1))
     assert record.mfa_method == "totp"
 
 
@@ -985,7 +1013,7 @@ def test_a_sign_in_started_after_the_revocation_outlives_its_marker(
     [marker] = [key for key in secondary_storage.data if key.startswith("mfa:revoked:")]
     secondary_storage.delete(marker)
 
-    _, record = auth.verify_mfa(after, code=code_now(secret, 1))
+    _, record = auth.complete_mfa_token_login(after, code=code_now(secret, 1))
     assert record.mfa_method == "totp"
 
 
@@ -994,12 +1022,12 @@ def test_revoking_one_session_leaves_sign_ins_waiting_for_a_code(
 ) -> None:
     """Signing out one device is about that device, not a lockout."""
     secret, codes = enrolled
-    _, record = auth.verify_mfa(_paused(auth), recovery_code=codes[0])
+    _, record = auth.complete_mfa_token_login(_paused(auth), recovery_code=codes[0])
     waiting = _paused(auth)
 
     assert auth.revoke_session(record.id, user_id="test")
 
-    _, finished = auth.verify_mfa(waiting, code=code_now(secret, 1))
+    _, finished = auth.complete_mfa_token_login(waiting, code=code_now(secret, 1))
     assert finished.mfa_method == "totp"
 
 
@@ -1127,6 +1155,74 @@ def test_a_token_issuer_issues_sessions_after_the_mfa_grant(
     assert [request.mfa_method for request in issued] == ["totp"]
     record = newest(session_storage)
     assert (record.login_method, record.mfa_method) == ("password", "totp")
+
+
+def test_a_token_issuers_own_challenge_becomes_the_grants(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+    enrolled: tuple[str, list[str]],
+) -> None:
+    """The grant's own check asks for no code, then the token_issuer's sign-in
+    through CrossAuth does. /token answers with a challenge it can finish."""
+    secret, _ = enrolled
+
+    def finish(client: TestClient, mfa_token: str) -> Any:
+        return client.post(
+            "/token",
+            data={
+                "grant_type": "urn:cross-auth:grant-type:mfa",
+                "client_id": "app-client",
+                "mfa_token": mfa_token,
+                "otp": code_now(secret, 1),
+            },
+        )
+
+    def issue_token(request: TokenIssueRequest) -> tuple[str, int]:
+        # No login_method: the rule below sees a different sign-in.
+        token, _ = auth.issue_session_token(
+            request.user_id, mfa_method=request.mfa_method
+        )
+        return token, 3600
+
+    auth = make_auth(
+        engine,
+        secondary_storage,
+        accounts_storage,
+        session_storage,
+        fake_provider,
+        oauth_server=replace(LEGACY_APP_OAUTH_SERVER, token_issuer=issue_token),
+        requires_mfa=lambda user, login_method: login_method != "password",
+    )
+    with app_for(auth) as client:
+        with legacy_password_grant():
+            paused = client.post(
+                "/token",
+                data={
+                    "grant_type": "password",
+                    "client_id": "app-client",
+                    "username": "test@example.com",
+                    "password": TEST_PASSWORD,
+                },
+            )
+        assert paused.status_code == 403, paused.text
+        assert paused.json()["error"] == "mfa_required"
+        assert paused.json()["methods"] == ["totp", "recovery_code"]
+        mfa_token = paused.json()["mfa_token"]
+        # The token_issuer's MFARequired carries no revocation marker, so the
+        # one that setting 2FA up left ends the challenge: it fails closed.
+        closed = finish(client, mfa_token)
+        [marker] = [
+            key for key in secondary_storage.data if key.startswith("mfa:revoked:")
+        ]
+        secondary_storage.delete(marker)
+        done = finish(client, mfa_token)
+
+    assert (closed.status_code, closed.json()["error"]) == (400, "invalid_grant")
+    assert done.status_code == 200, done.text
+    assert newest(session_storage).mfa_method == "totp"
 
 
 def test_a_client_cannot_claim_the_second_factor(
@@ -1278,8 +1374,9 @@ def test_a_fresh_password_sign_in_may_change_2fa(
     _, codes = enrolled
     with pytest.raises(MFARequired) as paused:
         auth.issue_session_token("test", login_method="password")
-    assert paused.value.challenge is not None
-    token, _ = auth.verify_mfa(paused.value.challenge, recovery_code=codes[0])
+    token, _ = auth.complete_mfa_token_login(
+        paused.value.challenge, recovery_code=codes[0]
+    )
     with app_for(auth) as client:
         client.headers["Authorization"] = f"Bearer {token}"
         allowed = change(client)
@@ -1314,7 +1411,7 @@ def _verify_mfa(
     challenge = _paused(auth)
     refuse()
     with pytest.raises(CrossAuthException) as refused:
-        auth.verify_mfa(challenge, code=code_now(secret, 1))
+        auth.complete_mfa_token_login(challenge, code=code_now(secret, 1))
     return refused.value.error, refused.value.status_code
 
 
@@ -1480,7 +1577,7 @@ def _bearer_challenge(auth: CrossAuth, client: TestClient) -> str:
 def _finish_with_verify_mfa(
     auth: CrossAuth, client: TestClient, challenge: str, code: str
 ) -> int:
-    auth.verify_mfa(challenge, code=code)
+    auth.complete_mfa_token_login(challenge, code=code)
     return 200
 
 
@@ -1498,7 +1595,8 @@ def test_the_verify_route_finishes_only_the_sign_ins_a_browser_waits_on(
     enrolled: tuple[str, list[str]],
 ) -> None:
     """A password grant's challenge finishes on /token, which checks the grant
-    is still on and the client is the same; a bearer one through verify_mfa."""
+    is still on and the client is the same; a bearer one through
+    complete_mfa_token_login."""
     secret, _ = enrolled
     verified: list[Any] = []
     with app_for(auth) as client:
@@ -1783,7 +1881,7 @@ def test_a_cut_short_secret_does_not_stop_the_users_other_factors(
         )
         db.commit()
 
-    _, record = auth.verify_mfa(_paused(auth), code=code_now(secret, 1))
+    _, record = auth.complete_mfa_token_login(_paused(auth), code=code_now(secret, 1))
 
     assert record.mfa_method == "totp"
 
@@ -1879,7 +1977,7 @@ def _without_verify_url(
     )
     return CrossAuth(
         providers=[fake_provider],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         config={"session": {"cookies": {"auth": True}}, "mfa": mfa},
@@ -1913,12 +2011,36 @@ def test_providers_need_a_verify_url_at_setup(
     with pytest.raises(ValueError, match="verify_url"):
         _without_verify_url(
             *storages,
-            mfa={"require_for_providers": False},
-            requires_mfa=lambda user, login_method: True,
+            mfa={
+                "require_for_providers": False,
+                "requires_mfa": lambda user, login_method: True,
+            },
         )
 
     # Core's rule with providers left out never sends anyone to the page.
     _without_verify_url(*storages, mfa={"require_for_providers": False})
+    # No rule, spelled out, is core's rule too.
+    _without_verify_url(
+        *storages, mfa={"require_for_providers": False, "requires_mfa": None}
+    )
+
+
+def test_a_rule_that_is_not_a_function_is_refused(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+) -> None:
+    with pytest.raises(ValueError, match="requires_mfa'\\] must be a function"):
+        make_auth(
+            engine,
+            secondary_storage,
+            accounts_storage,
+            session_storage,
+            fake_provider,
+            requires_mfa=True,
+        )
 
 
 class _HidesTheUser(MemoryAccountsStorage):
@@ -1961,7 +2083,7 @@ def test_the_mfa_routes_send_a_sliding_sessions_cookie_again(
     """Reading the session extends it; the browser must learn the new expiry."""
     sliding = CrossAuth(
         providers=[fake_provider],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         config={
@@ -2025,7 +2147,9 @@ def test_a_secret_under_an_older_key_moves_to_the_first_when_its_code_passes(
 
     before = sealed()
     rotating = make_auth(*storages, secret_keys=["new-key", "test-key"])
-    _, record = rotating.verify_mfa(_paused(rotating), code=code_now(secret, 1))
+    _, record = rotating.complete_mfa_token_login(
+        _paused(rotating), code=code_now(secret, 1)
+    )
     assert record.mfa_method == "totp"
     moved = sealed()
     assert moved != before
@@ -2035,7 +2159,7 @@ def test_a_secret_under_an_older_key_moves_to_the_first_when_its_code_passes(
     with time_machine.travel(
         datetime(2026, 1, 1, 12, 1, 1, tzinfo=timezone.utc), tick=False
     ):
-        rotated.verify_mfa(_paused(rotated), code=code_now(secret))
+        rotated.complete_mfa_token_login(_paused(rotated), code=code_now(secret))
     assert sealed() == moved
     assert caplog.records == []
 
@@ -2061,7 +2185,7 @@ def test_a_secret_no_key_reads_is_reported(
     )
 
     with pytest.raises(CrossAuthException) as wrong:
-        dropped.verify_mfa(_paused(dropped), code=code_now(secret, 1))
+        dropped.complete_mfa_token_login(_paused(dropped), code=code_now(secret, 1))
 
     assert wrong.value.error == "invalid_code"
     [warning] = caplog.records
@@ -2083,7 +2207,7 @@ def test_recovery_codes_are_too_long_to_search_for(
 
     # Typed without the dashes, in capitals, it is the same code.
     typed = codes[0].replace("-", " ").upper()
-    _, record = auth.verify_mfa(_paused(auth), recovery_code=typed)
+    _, record = auth.complete_mfa_token_login(_paused(auth), recovery_code=typed)
     assert record.mfa_method == "recovery_code"
 
 
@@ -2265,15 +2389,14 @@ def test_a_bearer_sign_in_sets_2fa_up_with_its_challenge(
         requiring.issue_session_token("test")
     assert paused.value.enrollment_required is True
     challenge = paused.value.challenge
-    assert challenge is not None
 
     with pytest.raises(CrossAuthException) as early:
-        requiring.verify_mfa(challenge)
+        requiring.complete_mfa_token_login(challenge)
     assert early.value.error == "mfa_enrollment_required"
 
     with app_for(requiring) as client:
         _set_up(client, challenge)
-    token, record = requiring.verify_mfa(challenge)
+    token, record = requiring.complete_mfa_token_login(challenge)
 
     assert token and record.mfa_method == "totp"
 
@@ -2286,7 +2409,6 @@ def test_setting_2fa_up_ends_the_users_other_sign_ins_waiting_to(
         requiring.issue_session_token("test")
     with pytest.raises(MFARequired) as mine:
         requiring.issue_session_token("test")
-    assert theirs.value.challenge is not None and mine.value.challenge is not None
 
     with app_for(requiring) as client:
         # Theirs has a secret of its own waiting for its first code.
@@ -2311,12 +2433,12 @@ def test_setting_2fa_up_ends_the_users_other_sign_ins_waiting_to(
         assert again.json()["error"] == "invalid_challenge"
 
     with pytest.raises(CrossAuthException) as ended:
-        requiring.verify_mfa(theirs.value.challenge)
+        requiring.complete_mfa_token_login(theirs.value.challenge)
     assert ended.value.error == "invalid_challenge"
     with Session(engine) as db:
         assert len(db.exec(select(MFATestFactor)).all()) == 1
     # Mine finishes.
-    _, record = requiring.verify_mfa(mine.value.challenge)
+    _, record = requiring.complete_mfa_token_login(mine.value.challenge)
     assert record.mfa_method == "totp"
 
 
@@ -2368,7 +2490,6 @@ def test_setting_2fa_up_at_sign_in_from_your_own_code_may_keep_the_sessions(
     with pytest.raises(MFARequired) as paused:
         requiring.issue_session_token("test")
     challenge = paused.value.challenge
-    assert challenge is not None
     app = FastAPI()
 
     @app.post("/set-up")
@@ -2390,7 +2511,7 @@ def test_setting_2fa_up_at_sign_in_from_your_own_code_may_keep_the_sessions(
         return session_storage.records[before_the_rule.id].revoked_at is None
 
     assert kept() is keep
-    _, record = requiring.verify_mfa(challenge)
+    _, record = requiring.complete_mfa_token_login(challenge)
     # Finishing changes neither.
     assert kept() is keep
     assert session_storage.records[record.id].revoked_at is None
@@ -2420,12 +2541,11 @@ def test_a_bearer_sign_in_that_sets_2fa_up_keeps_only_its_own_session(
     _, before_the_rule = auth.issue_session_token("test")
     with pytest.raises(MFARequired) as paused:
         requiring.issue_session_token("test")
-    assert paused.value.challenge is not None
     with app_for(requiring) as client:
         _set_up(client, paused.value.challenge)
     assert session_storage.records[before_the_rule.id].revoked_at is not None
 
-    _, record = requiring.verify_mfa(paused.value.challenge)
+    _, record = requiring.complete_mfa_token_login(paused.value.challenge)
 
     assert session_storage.records[record.id].revoked_at is None
 
@@ -2694,10 +2814,10 @@ def test_a_verify_hook_that_raises_does_not_give_the_wrong_code_back(
     one_try.after("mfa.verify")(audit)
     challenge = _paused(one_try)
     with pytest.raises(RuntimeError, match="audit log"):
-        one_try.verify_mfa(challenge, code="000000")
+        one_try.complete_mfa_token_login(challenge, code="000000")
 
     with pytest.raises(CrossAuthException) as spent:
-        one_try.verify_mfa(challenge, code=code_now(secret, 1))
+        one_try.complete_mfa_token_login(challenge, code=code_now(secret, 1))
 
     assert spent.value.error == "invalid_challenge"
 
@@ -2722,11 +2842,11 @@ def test_a_code_refused_while_locked_is_reported_by_its_method(
     refused: list[tuple[str, str | None]] = []
     strict.after("mfa.verify")(lambda e: refused.append((e.method, e.reason)))
     with pytest.raises(CrossAuthException) as wrong:
-        strict.verify_mfa(_paused(strict), code="000000")
+        strict.complete_mfa_token_login(_paused(strict), code="000000")
     assert wrong.value.error == "invalid_code"
 
     with pytest.raises(CrossAuthException) as locked:
-        strict.verify_mfa(_paused(strict), code="")
+        strict.complete_mfa_token_login(_paused(strict), code="")
 
     assert locked.value.error == "mfa_locked"
     assert refused == [("totp", "invalid_code"), ("totp", "locked")]
@@ -2795,7 +2915,7 @@ def test_an_enrollment_started_under_an_older_key_is_stored_under_the_first(
     assert confirmed.status_code == 201, confirmed.text
 
     rotated = make_auth(*storages, secret_keys=["new-key"])
-    _, record = rotated.verify_mfa(
+    _, record = rotated.complete_mfa_token_login(
         _paused(rotated), code=code_now(started["secret"], 1)
     )
     assert record.mfa_method == "totp"

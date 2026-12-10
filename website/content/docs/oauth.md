@@ -37,7 +37,7 @@ session cookie don't need it:
 ```python
 auth = CrossAuth(
     providers=providers,
-    storage=secondary_storage,
+    secondary_storage=secondary_storage,
     accounts_storage=accounts_storage,
     session_storage=session_storage,
     config={"session": {"cookies": {"auth": True}}},
@@ -71,7 +71,7 @@ clients = {
 
 auth = CrossAuth(
     providers=providers,
-    storage=secondary_storage,
+    secondary_storage=secondary_storage,
     accounts_storage=accounts_storage,
     session_storage=session_storage,
     config={"session": {"cookies": {"auth": True}}},

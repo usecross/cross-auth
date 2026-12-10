@@ -30,7 +30,7 @@ from fastapi.responses import JSONResponse
 
 auth = CrossAuth(
     providers=[],
-    storage=secondary_storage,
+    secondary_storage=secondary_storage,
     accounts_storage=accounts_storage,
     session_storage=session_storage,
 )
@@ -254,7 +254,7 @@ def user_can_authenticate(user: User) -> bool:
 
 auth = CrossAuth(
     providers=[],
-    storage=secondary_storage,
+    secondary_storage=secondary_storage,
     accounts_storage=accounts_storage,
     session_storage=session_storage,
     user_can_authenticate=user_can_authenticate,
@@ -478,7 +478,7 @@ from pwdlib import PasswordHash
 
 auth = CrossAuth(
     providers=[],
-    storage=secondary_storage,
+    secondary_storage=secondary_storage,
     accounts_storage=accounts_storage,
     session_storage=session_storage,
     password_hasher=PasswordHash.recommended(),
@@ -663,7 +663,7 @@ shape, like GitHub's `ghp_` tokens:
 ```python
 auth = CrossAuth(
     providers=[],
-    storage=secondary_storage,
+    secondary_storage=secondary_storage,
     accounts_storage=accounts_storage,
     session_storage=session_storage,
     config={"session": {"token_prefix": "myapp"}},
@@ -702,8 +702,9 @@ entropy. Cross-Auth stores only a hash of the token in `SessionStorage`,
 together with the session metadata and expiry.
 
 Every sign-in creates a new session with a new token. `login()`,
-`issue_session_token()`, `/token` and browser sign-in never reuse a token from
-before the sign-in, which prevents session fixation.
+`issue_session_token()`, browser sign-in and `/token` (unless you pass your own
+`token_issuer`) never reuse a token from before the sign-in, which prevents
+session fixation.
 
 ### Session Metadata
 
@@ -853,7 +854,7 @@ Set any of them under `config["session"]`:
 ```python
 auth = CrossAuth(
     providers=[],
-    storage=secondary_storage,
+    secondary_storage=secondary_storage,
     accounts_storage=accounts_storage,
     session_storage=session_storage,
     config={

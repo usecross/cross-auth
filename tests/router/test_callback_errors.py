@@ -20,7 +20,7 @@ def test_apple_callback_by_get_is_a_client_error(
         "com.example.app", team_id="team", key_id="key", private_key="unused"
     )
     auth = _build_auth(
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         providers=[apple],

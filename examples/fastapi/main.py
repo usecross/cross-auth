@@ -457,12 +457,11 @@ OAUTH_CLIENTS = {
 
 auth = CrossAuth(
     providers=providers,
-    storage=secondary_storage,
+    secondary_storage=secondary_storage,
     accounts_storage=accounts_storage,
     session_storage=session_storage,
     user_can_authenticate=user_can_authenticate,
     mfa_storage=mfa_storage,
-    requires_mfa=require_two_factor if REQUIRE_2FA else None,
     default_next_url="/profile",
     # Explicit here; needed when redirect URIs must not be derived from the
     # incoming request (e.g. behind a proxy).
@@ -486,6 +485,7 @@ auth = CrossAuth(
             "verify_url": "/login/2fa",
             "secret_keys": [MFA_SECRET_KEY],
             "challenge_cookie": MFA_CHALLENGE_COOKIE,
+            "requires_mfa": require_two_factor if REQUIRE_2FA else None,
         },
     },
 )
@@ -665,7 +665,6 @@ def login(
     except MFARequired as required:
         # The password matched; no session exists until the code does too.
         # The challenge travels in an HttpOnly cookie that /auth/mfa/verify reads.
-        assert required.challenge is not None
         pending = RedirectResponse(url="/login/2fa", status_code=303)
         pending.set_cookie(
             MFA_CHALLENGE_COOKIE,

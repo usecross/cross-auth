@@ -80,6 +80,7 @@ your migrations, before you turn 2FA on. Any storage implementing the
 | `secret_keys`              | —               | Keys that encrypt TOTP secrets (AES-GCM). The first encrypts, all decrypt: add a new key first to rotate.    |
 | `encrypt`, `decrypt`       | —               | Your own functions instead of `secret_keys`, such as a KMS. `decrypt` returns `None` when it cannot decrypt. |
 | `require_for_providers`    | `True`          | Whether provider sign-ins (Google, GitHub, Apple, ...) are challenged too.                                   |
+| `requires_mfa`             | none            | Your own rule for [which sign-ins are challenged](#which-sign-ins-are-challenged). It then decides alone.    |
 | `allow_unverified_email`   | `False`         | Allow users whose email is unverified to turn on 2FA.                                                        |
 | `challenge_ttl`            | `300`           | Seconds a sign-in may wait for its code, at most `3600`.                                                     |
 | `max_attempts`             | `5`             | Wrong codes one sign-in may try before it must start over.                                                   |
@@ -119,7 +120,7 @@ session never counts as a recent sign-in (see
 [Turning 2FA on and off](#turning-2fa-on-and-off)): it changes 2FA settings only
 after it calls `reauthenticate`. With `require_for_providers=False`, provider
 sign-ins are not challenged either, and passwords still are. For any other rule
-pass `requires_mfa`, which then decides alone, for device logins too:
+set `requires_mfa`, which then decides alone, for device logins too:
 
 ```python
 def requires_mfa(user, login_method: str | None) -> bool:
@@ -127,7 +128,17 @@ def requires_mfa(user, login_method: str | None) -> bool:
     return login_method != "google" and auth.get_mfa_status_for(user.id).enabled
 
 
-auth = CrossAuth(..., requires_mfa=requires_mfa)
+auth = CrossAuth(
+    ...,
+    config={
+        "mfa": {
+            "issuer": "Acme",
+            "verify_url": "/login/2fa",
+            "secret_keys": [os.environ["MFA_KEY"]],
+            "requires_mfa": requires_mfa,
+        },
+    },
+)
 ```
 
 With 2FA on, a sign-in for a user your accounts storage does not return is
@@ -154,8 +165,8 @@ session that turning 2FA on otherwise needs:
    `auth.confirm_totp_enrollment(request, challenge=..., enrollment_id=..., code=...)`.
    Show the recovery codes it returns.
 3. Finish the sign-in as you would with a code, without one: `POST /mfa/verify`,
-   `complete_mfa_login()` or `verify_mfa()`. Before step 2 they answer
-   `mfa_enrollment_required` (403).
+   `complete_mfa_login()` or `complete_mfa_token_login()`. Before step 2 they
+   answer `mfa_enrollment_required` (403).
 
 The routes take the challenge from the body's `challenge`, or from the HttpOnly
 challenge cookie that a provider sign-in sets. With the cookie they act for the
@@ -230,8 +241,8 @@ The router mounts the same operations as JSON routes:
 
 `POST /mfa/verify` finishes the sign-ins a browser waits on: your `login()`,
 provider sign-ins and OAuth clients' sign-ins. A bearer challenge finishes only
-through `verify_mfa()`, and a password grant's only at `/token`; posted here,
-they answer `invalid_challenge` without their code being checked.
+through `complete_mfa_token_login()`, and a password grant's only at `/token`;
+posted here, they answer `invalid_challenge` without their code being checked.
 
 As with the other routes, CSRF protection for cookie sessions is your job.
 
@@ -288,8 +299,8 @@ has set 2FA up. A wrong code costs one of the challenge's attempts.
 The default rule does not challenge a device login
 (`issue_session_token(..., login_method="device")`), but a `requires_mfa` of
 your own may, so handle `MFARequired` there as well. Finish with
-`auth.verify_mfa(challenge, code=...)`, which returns the token and its session
-record.
+`auth.complete_mfa_token_login(challenge, code=...)`, which returns the token
+and its session record.
 
 ### OAuth callbacks
 
