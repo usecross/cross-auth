@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlparse
 import respx
 from fastapi.testclient import TestClient
 
-from cross_auth._storage import SecondaryStorage
+from cross_auth import SecondaryStorage
 
 from .conftest import load_auth_request, mock_token_and_userinfo
 

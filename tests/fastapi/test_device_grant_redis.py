@@ -81,7 +81,7 @@ def auth(
     )
     return CrossAuth(
         providers=[],
-        storage=storage,
+        secondary_storage=storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         oauth_server=OAuthServer(

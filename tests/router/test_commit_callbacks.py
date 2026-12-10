@@ -9,9 +9,6 @@ blocks.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
-from copy import deepcopy
 from dataclasses import replace
 from typing import get_args
 
@@ -24,18 +21,17 @@ from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from sqlalchemy.exc import IntegrityError
 
+from cross_auth import TokenIssueRequest
 from cross_auth._accounts import _create_user_with_identity, _update_social_account
 from cross_auth._session import create_session, get_session
-from cross_auth._storage import CommitCallback
-from cross_auth._tokens import TokenIssueRequest
 from cross_auth.fastapi import CrossAuth
 from cross_auth.hooks import AfterLoginEvent, AfterLogoutEvent, BeforeLogoutEvent
 from cross_auth.hooks._types import HookEventName
 from tests.conftest import (
     TEST_PASSWORD,
     DeferredSessionStorage,
-    MemoryAccountsStorage,
     MemorySessionStorage,
+    TransactionalAccountsStorage,
 )
 
 from ..conftest import legacy_password_grant
@@ -44,38 +40,6 @@ from .conftest import (
     mock_token_and_userinfo,
     start_provider_auth,
 )
-
-
-class TransactionalAccountsStorage(MemoryAccountsStorage):
-    """Writes inside ``atomic()`` commit, or roll back, with the outermost block."""
-
-    def __init__(self, test_password_hash: str):
-        super().__init__(test_password_hash)
-        self._scopes: list[list[CommitCallback]] = []
-
-    @contextmanager
-    def atomic(self) -> Iterator[None]:
-        snapshot = deepcopy(self.data)
-        self._scopes.append([])
-        try:
-            yield
-        except BaseException:
-            self._scopes.pop()
-            self.data = snapshot
-            raise
-        callbacks = self._scopes.pop()
-        if self._scopes:
-            # Releasing a savepoint hands its callbacks to the enclosing block.
-            self._scopes[-1].extend(callbacks)
-            return
-        for callback in callbacks:
-            callback()
-
-    def on_commit(self, callback: CommitCallback) -> None:
-        if self._scopes:
-            self._scopes[-1].append(callback)
-        else:
-            callback()
 
 
 @pytest.fixture
@@ -113,7 +77,7 @@ def test_callback_completion_follows_the_storage_that_logged_in(
 def _trace_after_hooks(auth: CrossAuth) -> list[str]:
     trace: list[str] = []
     for name in get_args(HookEventName):
-        auth._context.hooks.register_after(
+        auth.router.context.hooks.register_after(
             name, lambda event, name=name: trace.append(name)
         )
     return trace
@@ -138,7 +102,7 @@ def _signup(auth: CrossAuth, subject: str):
         }
 
     return _create_user_with_identity(
-        context=auth._context,
+        context=auth.router.context,
         user_info={"id": subject, "email": f"{subject}@example.com"},
         email=f"{subject}@example.com",
         email_verified=True,
@@ -148,7 +112,7 @@ def _signup(auth: CrossAuth, subject: str):
 
 def _refresh(auth: CrossAuth, account, scope: str):
     return _update_social_account(
-        context=auth._context,
+        context=auth.router.context,
         social_account=account,
         access_token="new-token",
         refresh_token=None,

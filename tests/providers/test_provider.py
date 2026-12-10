@@ -9,9 +9,9 @@ import respx
 from cross_web import HTTPRequest, TestingHTTPRequestAdapter
 from pydantic import ConfigDict, Field, ValidationError
 
-from cross_auth import TokenResponse
+from cross_auth import Context, TokenResponse
 from cross_auth._auth_flow import handle_callback, start_token_flow
-from cross_auth._context import Context
+from cross_auth.exceptions import CrossAuthException
 from cross_auth.models.oauth_token_response import TokenErrorResponse
 from cross_auth.social_providers.discord import DiscordProvider
 from cross_auth.social_providers.github import GitHubProvider
@@ -450,6 +450,22 @@ def test_exchange_code_reports_timeout_without_retrying(
     assert caplog.records[0].__dict__["oauth_provider"] == "example"
     assert caplog.records[0].__dict__["oauth_error"] == "temporarily_unavailable"
     assert caplog.records[0].getMessage() == "Token exchange timed out"
+
+
+def test_an_oauth2_exception_is_a_cross_auth_exception():
+    """One handler covers a provider failure and every other refusal."""
+    error = OAuth2Exception("invalid_token", "id_token has expired")
+
+    assert isinstance(error, CrossAuthException)
+    assert (error.error, error.error_description) == (
+        "invalid_token",
+        "id_token has expired",
+    )
+    # What the callback answers these with, whichever handler reports one.
+    assert error.status_code == 400
+    # The description, which a log line or a traceback needs.
+    assert str(error) == "id_token has expired"
+    assert repr(error) == "OAuth2Exception('id_token has expired')"
 
 
 @pytest.mark.parametrize(

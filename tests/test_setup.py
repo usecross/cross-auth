@@ -6,13 +6,16 @@ from typing import Any
 import pytest
 from cross_web import HTTPRequest
 
-from cross_auth._clients import OAuthClient
-from cross_auth._config import Config
-from cross_auth._email import normalize_email as default_normalize_email
+from cross_auth import (
+    AccountsStorage,
+    Config,
+    OAuthClient,
+    OAuthServer,
+    SecondaryStorage,
+    normalize_email as default_normalize_email,
+)
 from cross_auth._issuer import Issuer
-from cross_auth._oauth_server import OAuthServer
 from cross_auth._setup import build_auth_setup
-from cross_auth._storage import AccountsStorage, SecondaryStorage
 from cross_auth.hooks import HookRegistry
 from cross_auth.social_providers.github import GitHubProvider
 from cross_auth.social_providers.oauth import OAuth2Provider

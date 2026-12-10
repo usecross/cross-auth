@@ -55,6 +55,7 @@ frameworks/
   support/browser.ts              shared browser actions and profile/session checks
   support/fixtures.ts             scenario-owned app/provider, network guard, identities
   support/google.ts               emulator seed, test identities, account picker
+  support/totp.ts                 authenticator-app codes for the 2FA scenario
   support/plan.ts                 ports derived from resolved Playwright config
   support/process.ts              server start, readiness and cleanup
   django/app.ts                   Django startup/state + declarative routes/labels
@@ -85,6 +86,11 @@ frameworks/
 - Server output goes to each scenario's `servers/` directory beneath
   `test-results/frameworks/` and is attached to failures beside Playwright's
   trace.
+- On a pull request, CI runs the specs it changes a second time on video: the
+  files it touches under `e2e/` and the specs that import them
+  (`--only-changed`). The job summary lists them and links to `e2e-videos.html`,
+  one page with every video that `video-page.ts` builds. It is uploaded as it
+  is, not zipped, and kept for two days. That pass does not fail the job.
 - Emulator users are seeded before each scenario starts; every Google identity
   is declared in `support/google.ts`. The fixture seeds the actual scenario's
   `testInfo.repeatEachIndex`; unlike global setup or worker project config, this
@@ -109,6 +115,9 @@ Test-only configuration stays out of the examples' defaults:
 - FastAPI: `examples/fastapi/main.py` reads `EXAMPLE_BASE_URL`,
   `EXAMPLE_DATABASE_URL` and `GOOGLE_EMULATOR_URL`. Unset, the demo is the same
   in-memory GitHub-only app as before.
+- A spec adds environment variables to its scenarios' app process with
+  `test.use({ serverEnv: { ... } })`, as the required 2FA specs do with the
+  examples' `REQUIRE_2FA=1`.
 
 Both apps subclass `GoogleProvider` only to accept the emulator's issuer (its
 own URL). The provider derives JWKS cache identity from its endpoint. Signature,
@@ -132,6 +141,19 @@ Shared, run for each framework:
   `before("oauth.callback")` hook) answers 403 to a new identity, leaving no
   session, user or identity.
 - An unverified Google email cannot sign up and leaves nothing behind.
+- Two-factor authentication, through the example's own settings pages: a Google
+  user turns on an authenticator app (the page shows a QR code and the key; the
+  test computes RFC 6238 codes from the key in `support/totp.ts`), signs out,
+  and signs in again only after the verify step: a wrong code and the code that
+  confirmed enrollment are refused, the next code works. Then a recovery code
+  signs in once, regenerating replaces every old code, and removing the
+  authenticator lets Google sign in alone again.
+- Required two-factor authentication (`contract/two-factor-required.spec.ts`,
+  with the examples' `REQUIRE_2FA=1`): a new Google user has no session until
+  they set up an authenticator on the verify step. A wrong first code keeps the
+  same key; the right one shows the recovery codes, and saving them finishes the
+  sign-in. The next sign-in is the ordinary code step. Reloading the recovery
+  codes page leaves the sign-in finishable.
 
 Assertions use the app's own pages and the rows in its database (`facts` returns
 the users with an email and the Google identities that belong to them or report
@@ -141,6 +163,12 @@ Framework-specific, run only for that framework:
 
 - Django (`django/csrf.spec.ts`): the provider views are POSTs behind
   `CsrfViewMiddleware`; a request without a token is refused.
+- Django (`django/two-factor-required.spec.ts`): with `REQUIRE_2FA=1`, a user
+  with only a password has no verified email, so the verify step tells them to
+  connect Google and they stay signed out.
+- FastAPI (`fastapi/two-factor-required.spec.ts`): with `REQUIRE_2FA=1`, a
+  password user, whose email is verified, sets 2FA up from the example's own
+  password form.
 - FastAPI (`fastapi/connect-integration.spec.ts`): `GET /auth/google/connect`
   adds an integration-only connection, which sign-in refuses. Django only offers
   login-enabled linking, so the shared "connect" step uses each framework's

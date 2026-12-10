@@ -13,11 +13,10 @@ from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from respx import MockRouter
 
+from cross_auth import Config, OAuthClient, OAuthServer
 from cross_auth._auth_flow import AuthRequest, LinkCodeData
-from cross_auth._config import Config
 from cross_auth._issuer import AuthorizationCodeGrantData
 from cross_auth._session import get_session
-from cross_auth import OAuthClient, OAuthServer
 from cross_auth.exceptions import CrossAuthException
 from cross_auth.fastapi import CrossAuth
 from cross_auth.hooks import (
@@ -81,7 +80,7 @@ def _make_auth(
         config = {"session": {"cookies": {"auth": True}}}
     return CrossAuth(
         providers=providers if providers is not None else [],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         get_user_from_request=get_user_from_request,

@@ -78,7 +78,7 @@ from cross_auth.fastapi import CrossAuth
 
 auth = CrossAuth(
     providers=[],
-    storage=secondary_storage,
+    secondary_storage=secondary_storage,
     accounts_storage=accounts_storage,
     session_storage=session_storage,
 )
@@ -94,27 +94,40 @@ dot-aliases).
 ```python
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 app = FastAPI()
 app.include_router(auth.router)
 
 
+class LoginForm(BaseModel):
+    email: str
+    password: str
+
+
 @app.post("/login")
-def login(email: str, password: str):
-    user = auth.authenticate(email, password)
+def login(form: LoginForm):
+    user = auth.authenticate(form.email, form.password)
     if user is None:
         return JSONResponse({"error": "Invalid credentials"}, status_code=401)
 
-    response = JSONResponse({"user": user.id})
+    response = JSONResponse({"user": str(user.id)})
     auth.login(str(user.id), response=response)
     return response
 ```
 
 ## Step 4: Logout
 
+The router you included in Step 3 already serves `POST /logout`: it revokes the
+caller's session, clears the cookie and answers `204 No Content`. See
+[Logout](/docs/session-authentication#logout).
+
+To log out from an endpoint of your own, call `auth.logout`. Give it another
+path: the router's `/logout` was included first, so it would answer instead.
+
 ```python
-@app.post("/logout")
-def logout(request: Request):
+@app.post("/sign-out")
+def sign_out(request: Request):
     response = JSONResponse({"ok": True})
     auth.logout(request, response=response)
     return response
@@ -159,7 +172,7 @@ auth = CrossAuth(
             client_secret=os.environ["GOOGLE_CLIENT_SECRET"],
         )
     ],
-    storage=secondary_storage,
+    secondary_storage=secondary_storage,
     accounts_storage=accounts_storage,
     session_storage=session_storage,
     config={"session": {"cookies": {"auth": True}}},

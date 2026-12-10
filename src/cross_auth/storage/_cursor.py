@@ -1,5 +1,4 @@
 import base64
-import binascii
 import json
 import uuid
 from dataclasses import dataclass
@@ -7,6 +6,7 @@ from datetime import datetime
 
 from cross_auth.exceptions import InvalidCursorError
 
+_INVALID_CURSOR = "Invalid session pagination cursor"
 
 # The encoded payload, including JSON escaping of string IDs, is bounded in
 # both directions. Applications with larger identifiers cannot use pagination.
@@ -38,29 +38,25 @@ def encode_cursor(order_by: str, order_value: datetime, row_id: object) -> str:
 
 def decode_cursor(cursor: str) -> Cursor:
     if len(cursor) > _MAX_CURSOR_LENGTH:
-        raise InvalidCursorError("Invalid session pagination cursor")
+        raise InvalidCursorError(_INVALID_CURSOR)
     try:
         raw = base64.urlsafe_b64decode(cursor.encode())
         payload = json.loads(raw)
         if not isinstance(payload, dict):
-            raise InvalidCursorError("Invalid session pagination cursor")
+            raise InvalidCursorError(_INVALID_CURSOR)
         order_by = payload["o"]
         value = payload["v"]
         if not isinstance(order_by, str) or not isinstance(value, str):
-            raise InvalidCursorError("Invalid session pagination cursor")
+            raise InvalidCursorError(_INVALID_CURSOR)
         return Cursor(
             order_by=order_by,
             value=datetime.fromisoformat(value),
             row_id=_deserialize_cursor_id(payload["id"]),
         )
-    except (
-        ValueError,
-        KeyError,
-        TypeError,
-        binascii.Error,
-        RecursionError,
-    ) as exc:
-        raise InvalidCursorError("Invalid session pagination cursor") from exc
+    except InvalidCursorError:
+        raise
+    except (ValueError, KeyError, TypeError, RecursionError) as exc:
+        raise InvalidCursorError(_INVALID_CURSOR) from exc
 
 
 def _serialize_cursor_id(row_id: object) -> object:
@@ -80,7 +76,7 @@ def _deserialize_cursor_id(value: object) -> object:
         case {"t": "uuid", "v": str(raw)}:
             return uuid.UUID(raw)
         case bool():
-            raise InvalidCursorError("Invalid session pagination cursor")
+            raise InvalidCursorError(_INVALID_CURSOR)
         case int() | str():
             return value
-    raise InvalidCursorError("Invalid session pagination cursor")
+    raise InvalidCursorError(_INVALID_CURSOR)

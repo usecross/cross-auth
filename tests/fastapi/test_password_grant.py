@@ -12,8 +12,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from cross_auth import OAuthServer
-from cross_auth._storage import AccountsStorage, SecondaryStorage
+from cross_auth import AccountsStorage, OAuthServer, SecondaryStorage
 from cross_auth.fastapi import CrossAuth
 from cross_auth.router import AuthRouter
 
@@ -51,7 +50,7 @@ def _auth(
 ) -> CrossAuth:
     return CrossAuth(
         providers=[],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         oauth_server=oauth_server,
@@ -114,7 +113,7 @@ def test_disabled_password_grant_is_unsupported_without_side_effects(
 ):
     auth = _auth(secondary_storage, accounts_storage, session_storage, oauth_server)
     for event in ("token.password", "authenticate", "login"):
-        auth._context.hooks.register_before(
+        auth.router.context.hooks.register_before(
             event, lambda _event, name=event: hook_calls.append(name)
         )
 
@@ -249,7 +248,12 @@ def test_legacy_schema_marks_only_the_password_variant_deprecated(
     assert _missing_refs(schema) == set()
     assert {
         _grant_type(variant): variant.get("deprecated") for variant in body["oneOf"]
-    } == {"authorization_code": None, "password": True}
+    } == {
+        "authorization_code": None,
+        "password": True,
+        # Finishes a password grant that asked for a second factor.
+        "urn:cross-auth:grant-type:mfa": None,
+    }
     assert router.extra_schemas["PasswordGrantRequest"]["deprecated"] is True
     assert "deprecated" not in router.extra_schemas["AuthorizationCodeGrantRequest"]
 
@@ -284,7 +288,7 @@ def test_password_grant_is_not_a_constructor_argument(
     with pytest.raises(TypeError, match="password_grant"):
         CrossAuth(
             providers=[],
-            storage=secondary_storage,
+            secondary_storage=secondary_storage,
             accounts_storage=accounts_storage,
             **removed,
         )

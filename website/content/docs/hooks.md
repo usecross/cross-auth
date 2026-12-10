@@ -27,7 +27,7 @@ from cross_auth.fastapi import CrossAuth
 
 auth = CrossAuth(
     providers=[],
-    storage=secondary_storage,
+    secondary_storage=secondary_storage,
     accounts_storage=accounts_storage,
     session_storage=session_storage,
 )
@@ -43,10 +43,8 @@ queue, or observability code.
   mutable event fields documented below.
 - Use `after` hooks for post-success work such as audit logs, metrics, welcome
   emails, or provisioning records.
-- Session and account hooks (`authenticate`, `login`, `logout`,
-  `session.revoke`, `user.create`, `social_account.create`,
-  `social_account.update`) are synchronous. OAuth and token hooks may be
-  synchronous or asynchronous.
+- Hooks are synchronous functions. Registering an `async def` hook raises
+  `TypeError`, and so does a hook that returns an awaitable when it runs.
 - Hook events use framework-neutral `cross_web` request and response objects at
   the hook boundary.
 - Do not enforce security policy in an `after` hook. If an operation should be
@@ -196,11 +194,13 @@ linking an account, and refreshing a sliding session are not logins either.
 return an updated event to change `login_method`, `max_age`, `metadata`, or the
 cookie login `response`. It cannot change who logs in: returning a different
 `user_id` (or `credential`, or adding/removing `response`) raises `ValueError`
-and nothing is issued. When a `token_issuer` mints the credential, Cross-Auth
-creates no session: `max_age` and `metadata` are `None`, and setting either
-raises `ValueError` because Cross-Auth cannot apply them. Your issuer decides
-its token's lifetime and claims; the hooks can still deny the login before the
-issuer is called.
+and nothing is issued. So does renaming a `"device"` login when
+[two-factor authentication](/docs/two-factor#which-sign-ins-are-challenged) is
+on, which treats that label specially. When a `token_issuer` mints the
+credential, Cross-Auth creates no session: `max_age` and `metadata` are `None`,
+and setting either raises `ValueError` because Cross-Auth cannot apply them.
+Your issuer decides its token's lifetime and claims; the hooks can still deny
+the login before the issuer is called.
 
 `login_method` says how the user signed in: the provider id for a browser OAuth
 sign-in, an authorization code or `sign_in_with_id_token`, `"password"` for the
@@ -476,14 +476,14 @@ from cross_auth.hooks import AfterOAuthAuthorizeEvent, BeforeOAuthAuthorizeEvent
 
 
 @auth.before("oauth.authorize")
-async def apply_tenant_login_hint(
+def apply_tenant_login_hint(
     event: BeforeOAuthAuthorizeEvent,
 ) -> BeforeOAuthAuthorizeEvent | None:
     tenant = event.request.query_params.get("tenant")
     if tenant is None:
         return None
 
-    domain = await tenants.primary_email_domain(tenant)
+    domain = tenants.primary_email_domain(tenant)
     if domain is None:
         raise CrossAuthException("access_denied", "Unknown tenant", 400)
 
@@ -491,7 +491,7 @@ async def apply_tenant_login_hint(
 
 
 @auth.after("oauth.authorize")
-async def track_authorize(event: AfterOAuthAuthorizeEvent) -> None:
+def track_authorize(event: AfterOAuthAuthorizeEvent) -> None:
     metrics.increment(
         "oauth.authorize.redirect",
         tags={"provider": event.provider.id, "client_id": event.client_id},
@@ -514,7 +514,7 @@ from cross_auth.hooks import AfterOAuthCallbackEvent, BeforeOAuthCallbackEvent
 
 
 @auth.before("oauth.callback")
-async def require_company_email(
+def require_company_email(
     event: BeforeOAuthCallbackEvent,
 ) -> None:
     email = event.validated_user_info.email
@@ -530,9 +530,9 @@ async def require_company_email(
 
 
 @auth.after("oauth.callback")
-async def provision_new_oauth_user(event: AfterOAuthCallbackEvent) -> None:
+def provision_new_oauth_user(event: AfterOAuthCallbackEvent) -> None:
     if event.created_user is not None:
-        await profiles.create_default_workspace(event.created_user.id)
+        profiles.create_default_workspace(event.created_user.id)
         emails.enqueue_welcome(event.created_user.email)
 
     if event.created_social_account is not None:
@@ -548,6 +548,13 @@ For browser session callbacks, `event.authorization_code`, `event.redirect_uri`,
 and `event.client_state` are `None`. Those fields are populated for OAuth
 authorization-code client flows.
 
+With [two-factor authentication](/docs/two-factor), the after hook runs when the
+provider's part is done, which is before a sign-in that needs a code gets it.
+For a client flow those three fields are then `None` too: the authorization code
+is created only once the code checks out, and the hook does not run again. Use
+`token.authorization_code` to see the code being exchanged, and `mfa.verify` or
+the `login` hooks' `mfa_method` for the second factor.
+
 ### `oauth.link`
 
 Runs when an authenticated user starts linking another OAuth provider account.
@@ -561,7 +568,7 @@ from cross_auth.hooks import AfterOAuthLinkEvent, BeforeOAuthLinkEvent
 
 
 @auth.before("oauth.link")
-async def allow_only_company_users(event: BeforeOAuthLinkEvent) -> None:
+def allow_only_company_users(event: BeforeOAuthLinkEvent) -> None:
     if not event.user.email.endswith("@example.com"):
         raise CrossAuthException(
             "forbidden",
@@ -571,7 +578,7 @@ async def allow_only_company_users(event: BeforeOAuthLinkEvent) -> None:
 
 
 @auth.after("oauth.link")
-async def audit_link_start(event: AfterOAuthLinkEvent) -> None:
+def audit_link_start(event: AfterOAuthLinkEvent) -> None:
     audit_log.record(
         "oauth_link_started",
         user_id=str(event.user.id),
@@ -597,7 +604,7 @@ from cross_auth.hooks import (
 
 
 @auth.before("oauth.finalize_link")
-async def require_same_email_for_link(
+def require_same_email_for_link(
     event: BeforeOAuthFinalizeLinkEvent,
 ) -> BeforeOAuthFinalizeLinkEvent:
     provider_email = event.validated_user_info.email
@@ -612,7 +619,7 @@ async def require_same_email_for_link(
 
 
 @auth.after("oauth.finalize_link")
-async def audit_link_complete(event: AfterOAuthFinalizeLinkEvent) -> None:
+def audit_link_complete(event: AfterOAuthFinalizeLinkEvent) -> None:
     audit_log.record(
         "oauth_link_completed",
         user_id=str(event.user.id),
@@ -647,7 +654,7 @@ from cross_auth.hooks import (
 
 
 @auth.before("oauth.disconnect")
-async def require_disconnect_enabled(event: BeforeOAuthDisconnectEvent) -> None:
+def require_disconnect_enabled(event: BeforeOAuthDisconnectEvent) -> None:
     if event.provider.id == "github" and not settings.ALLOW_GITHUB_DISCONNECT:
         raise CrossAuthException(
             "forbidden",
@@ -657,7 +664,7 @@ async def require_disconnect_enabled(event: BeforeOAuthDisconnectEvent) -> None:
 
 
 @auth.after("oauth.disconnect")
-async def cleanup_provider_state(event: AfterOAuthDisconnectEvent) -> None:
+def cleanup_provider_state(event: AfterOAuthDisconnectEvent) -> None:
     audit_log.record(
         "oauth_disconnected",
         user_id=str(event.user.id),
@@ -755,7 +762,7 @@ from cross_auth.hooks import AfterTokenPasswordEvent, BeforeTokenPasswordEvent
 
 
 @auth.before("token.password")
-async def block_password_grant_for_legacy_spa(
+def block_password_grant_for_legacy_spa(
     event: BeforeTokenPasswordEvent,
 ) -> None:
     if event.client_id == "legacy-spa":
@@ -767,7 +774,7 @@ async def block_password_grant_for_legacy_spa(
 
 
 @auth.after("token.password")
-async def audit_password_grant(event: AfterTokenPasswordEvent) -> None:
+def audit_password_grant(event: AfterTokenPasswordEvent) -> None:
     audit_log.record(
         "password_token_issued",
         client_id=event.client_id,
@@ -791,10 +798,10 @@ from cross_auth.hooks import (
 
 
 @auth.before("token.authorization_code")
-async def enforce_auth_code_token_policy(
+def enforce_auth_code_token_policy(
     event: BeforeTokenAuthorizationCodeEvent,
 ) -> None:
-    if await profiles.is_suspended(event.user_id):
+    if profiles.is_suspended(event.user_id):
         raise CrossAuthException(
             "invalid_grant",
             "User is not allowed to receive tokens",
@@ -811,7 +818,7 @@ async def enforce_auth_code_token_policy(
 
 
 @auth.after("token.authorization_code")
-async def audit_auth_code_grant(
+def audit_auth_code_grant(
     event: AfterTokenAuthorizationCodeEvent,
 ) -> None:
     audit_log.record(

@@ -141,7 +141,7 @@ def make_auth(
     server_options = kwargs.pop("oauth_server_options", {})
     return CrossAuth(
         providers=[],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         oauth_server=OAuthServer(
@@ -277,7 +277,7 @@ def test_without_the_device_grant_nothing_is_mounted(
 ) -> None:
     auth = CrossAuth(
         providers=[],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         oauth_server=OAuthServer(get_client=CLIENTS.get),

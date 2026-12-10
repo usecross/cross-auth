@@ -18,65 +18,33 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
-from cross_auth import OAuthServer, SecondaryStorage, User
-from cross_auth._session import UserCanAuthenticate, create_session
-from cross_auth._tokens import TokenIssueRequest
+from cross_auth import (
+    OAuthServer,
+    SecondaryStorage,
+    TokenIssueRequest,
+    User,
+    UserCanAuthenticate,
+)
+from cross_auth._session import create_session
 from cross_auth.exceptions import CrossAuthException
 from cross_auth.fastapi import CrossAuth, SessionCookieMiddleware
 from cross_auth.hooks import AfterAuthenticateEvent, BeforeLoginEvent
 
 from ..conftest import (
     LEGACY_PASSWORD_SERVER,
+    SUSPENDED,
     TEST_CLIENTS,
     TEST_PASSWORD,
     MemoryAccountsStorage,
     MemorySessionStorage,
+    Rule,
     legacy_password_grant,
 )
 from ..conftest import User as MemoryUser
 
 NOW = datetime(2026, 11, 12, 12, 0, tzinfo=UTC)
 SLIDING = {"max_age": 60, "update_age": 10, "cookies": {"secure": False}}
-# Not the generic refusal's 403, so a response shows whose status it has.
-SUSPENDED = CrossAuthException("account_suspended", "Account suspended", 423)
 REFUSED = ("access_denied", "Sign-in is not allowed", 403)
-
-
-class Rule:
-    """Refuses the user ids in ``refused`` and records each user it checks.
-
-    It refuses with False or, when set, with ``error``: raised, or returned
-    with ``returns``.
-    """
-
-    def __init__(self) -> None:
-        self.refused: set[str] = set()
-        self.error: CrossAuthException | None = None
-        self.returns = False
-        self.checked: list[str] = []
-
-    def __call__(self, user: User) -> bool | CrossAuthException:
-        self.checked.append(str(user.id))
-        if str(user.id) not in self.refused:
-            return True
-        if self.error is None:
-            return False
-        if self.returns:
-            return self.error
-        raise self.error
-
-
-@pytest.fixture
-def rule() -> Rule:
-    return Rule()
-
-
-@pytest.fixture(params=["raised", "returned"])
-def own_error_rule(request: pytest.FixtureRequest, rule: Rule) -> Rule:
-    """A rule that refuses with SUSPENDED, which logins raise either way."""
-    rule.error = SUSPENDED
-    rule.returns = request.param == "returned"
-    return rule
 
 
 @pytest.fixture(params=["false", "returned"])
@@ -97,7 +65,7 @@ def _auth(
 ) -> CrossAuth:
     return CrossAuth(
         providers=[],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         user_can_authenticate=rule,

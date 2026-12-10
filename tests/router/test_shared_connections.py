@@ -4,51 +4,17 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 import respx
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 
 from cross_auth._session import get_session
-from tests.conftest import SocialAccount, User
+from tests.conftest import SocialAccount
 
-from .conftest import mock_token_and_userinfo, start_provider_auth
-from .test_link_flow import _LINK_CODE_VERIFIER, _store_link_code
-
-
-@pytest.fixture
-def personal_account(accounts_storage):
-    account = SocialAccount(
-        id="personal-github",
-        user_id="personal",
-        provider="fake",
-        provider_user_id="patrick91",
-        access_token="personal-token",
-        is_login_method=True,
-    )
-    accounts_storage.data["personal"] = User(
-        id="personal",
-        email="personal@example.com",
-        email_verified=True,
-        hashed_password=None,
-        social_accounts=[account],
-    )
-    return account
-
-
-def _client(build_auth, accounts_storage, *, shared=True):
-    accounts_storage.shared_connections = shared
-    auth = build_auth(
-        config={
-            "session": {"cookies": {"auth": True}},
-            "account_linking": {
-                "enabled": True,
-                "allow_different_emails": True,
-                "allow_shared_connections": shared,
-            },
-        }
-    )
-    app = FastAPI()
-    app.include_router(auth.router)
-    return TestClient(app, follow_redirects=False)
+from .conftest import (
+    LINK_CODE_VERIFIER,
+    mock_token_and_userinfo,
+    linking_client,
+    start_provider_auth,
+    store_link_code,
+)
 
 
 def _connect(client):
@@ -67,7 +33,7 @@ def test_shared_connect_and_reconnect_only_update_work_credentials(
 ):
     mock_token_and_userinfo(provider_user_id="patrick91")
 
-    with _client(build_auth, accounts_storage) as client:
+    with linking_client(build_auth, accounts_storage) as client:
         assert _connect(client).status_code == 302
 
         work_account = accounts_storage.find_social_account(
@@ -102,7 +68,7 @@ def test_shared_identity_sign_in_requires_and_selects_login_owner(
     )
     mock_token_and_userinfo(provider_user_id="patrick91")
 
-    with _client(build_auth, accounts_storage) as client:
+    with linking_client(build_auth, accounts_storage) as client:
         _, state = start_provider_auth(client, "/fake/login")
         response = client.get(
             "/fake/callback", params={"code": "provider-code", "state": state}
@@ -138,15 +104,15 @@ def test_link_sharing_preserves_exclusive_login_owner(
     success,
 ):
     mock_token_and_userinfo(provider_user_id="patrick91")
-    code = _store_link_code(secondary_storage)
+    code = store_link_code(secondary_storage)
 
-    with _client(build_auth, accounts_storage, shared=shared) as client:
+    with linking_client(build_auth, accounts_storage, shared=shared) as client:
         response = client.post(
             "/fake/finalize-link",
             headers={"Authorization": "Bearer test"},
             json={
                 "link_code": code,
-                "code_verifier": _LINK_CODE_VERIFIER,
+                "code_verifier": LINK_CODE_VERIFIER,
                 "allow_login": allow_login,
             },
         )
@@ -180,7 +146,7 @@ def test_sign_in_does_not_promote_own_connection_created_after_initial_lookup(
     monkeypatch.setattr(accounts_storage, "has_social_account", lookup_then_connect)
     mock_token_and_userinfo(email="test@example.com", provider_user_id="patrick91")
 
-    with _client(build_auth, accounts_storage) as client:
+    with linking_client(build_auth, accounts_storage) as client:
         _, state = start_provider_auth(client, "/fake/login")
         response = client.get(
             "/fake/callback", params={"code": "provider-code", "state": state}
@@ -199,7 +165,7 @@ def test_exclusive_policy_rejects_existing_connection_even_with_shared_storage(
 ):
     mock_token_and_userinfo(provider_user_id="patrick91")
 
-    with _client(build_auth, accounts_storage, shared=False) as client:
+    with linking_client(build_auth, accounts_storage, shared=False) as client:
         accounts_storage.shared_connections = True
         response = _connect(client)
 

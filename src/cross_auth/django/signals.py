@@ -1,5 +1,5 @@
 """Signals sent around Cross Auth's provider sign-in, linking and disconnecting,
-and around revoking sessions.
+around revoking sessions, and around two-factor authentication.
 
 Connect receivers with ``@receiver`` in a module that your app's
 ``AppConfig.ready()`` imports. Each signal's sender is the user model, and
@@ -22,11 +22,11 @@ and the callback, and as JSON from the token and logout views.
 Signals are sent with ``Signal.send()``: a receiver's exception propagates and
 return values are ignored.
 
-Apart from the session signals, they cover only Cross Auth's provider flows.
-Django emits ``user_logged_in``
-and ``user_logged_out`` through its native login and logout functions, including
-password flows. Provider failures do not emit Django's ``user_login_failed``;
-that signal belongs to failed calls to Django's ``authenticate()``.
+Apart from the session and two-factor signals, they cover only Cross Auth's
+provider flows. Django emits ``user_logged_in`` and ``user_logged_out``
+through its native login and logout functions, including password flows.
+Provider failures do not emit Django's ``user_login_failed``; that signal
+belongs to failed calls to Django's ``authenticate()``.
 """
 
 from django.dispatch import Signal
@@ -153,15 +153,19 @@ Arguments: ``social_account``, the removed ``cross_auth.SocialAccount``; its
 before_session_revoke = Signal()
 """Sent by ``revoke_session`` and ``revoke_other_sessions`` in
 ``cross_auth.django.sessions`` before they sign out any session, and by the
-OAuth server's logout view before it revokes bearer tokens.
+OAuth server's logout view before it revokes bearer tokens. A login that
+sets two-factor authentication up sends it too, once its first code checks
+out and before it signs its user out of their sessions.
 
 Arguments: ``user_id``, ``scope`` and ``session_id``. ``scope`` is ``"one"``
 for ``revoke_session`` and for a logout of the request's own token,
-``"others"`` for ``revoke_other_sessions``, and ``"all"`` for a logout of
-every session of the user. ``session_id`` is the session's ``id`` for
-``"one"`` and ``None`` otherwise. It is sent only for an active session of
-the user. No ``provider``. Refusing signs nothing out; the logout view then
-answers ``access_denied`` as JSON in place of Django's 403 response.
+``"others"`` for ``revoke_other_sessions`` and for a login that sets 2FA up,
+and ``"all"`` for a logout of every session of the user. ``session_id`` is
+the session's ``id`` for ``"one"`` and ``None`` otherwise. It is sent only
+for an active session of the user, except by a login that sets 2FA up, which
+sends it whether or not its user has one. No ``provider``. Refusing signs
+nothing out; the logout view then answers ``access_denied`` as JSON in place
+of Django's 403 response, and a login that sets 2FA up goes on.
 """
 
 session_revoked = Signal()
@@ -169,6 +173,55 @@ session_revoked = Signal()
 
 Arguments: ``user``, ``scope``, ``session_id`` and ``revoked_count``, how many
 sessions were signed out. ``user`` is ``request.user``, as Django's
-``user_logged_out`` sends it; from the logout view, where ``request.user`` is
-not signed in, it is the token's user. No ``provider``.
+``user_logged_out`` sends it; from the logout view and from a login that sets
+2FA up, where ``request.user`` is not signed in, it is the token's or the
+login's user. No ``provider``.
+"""
+
+mfa_verified = Signal()
+"""Sent once a sign-in that needed two-factor authentication passed it and
+the user is logged in: the full sign-in. For users with 2FA, Django's
+``user_logged_in`` marks only the first factor of a login through
+``login()``; for a Cross Auth provider sign-in it too is sent once the second
+factor passed.
+
+Arguments: ``user``, the native user, and ``method``, ``"totp"`` or
+``"recovery_code"``. Not sent for an OAuth client's sign-in, which logs no one
+in; its ``after_login`` comes from the token view.
+"""
+
+mfa_verification_failed = Signal()
+"""Sent for each wrong or refused second-factor code.
+
+Arguments: ``user_id``, ``purpose`` (``"sign_in"``, ``"reauthenticate"`` or
+``"enrollment"``), ``method`` and ``reason`` (``"invalid_code"`` or
+``"locked"``, or ``"invalid_password"`` when reauthenticating).
+"""
+
+mfa_factor_added = Signal()
+"""Sent once a new authenticator is stored, after its first code checked out.
+
+Arguments: ``factor``, the ``cross_auth.MFAFactor``, and ``enabled_mfa``,
+True when it is the user's first factor and so turned 2FA on.
+"""
+
+mfa_factor_removed = Signal()
+"""Sent once a factor is deleted.
+
+Arguments: ``user_id``, ``factor_id``, ``type`` and ``mfa_enabled``, False
+when it was the user's last factor and so turned 2FA off.
+"""
+
+recovery_codes_regenerated = Signal()
+"""Sent once a user's recovery codes were replaced.
+
+Arguments: ``user_id`` and ``count``.
+"""
+
+recovery_code_used = Signal()
+"""Sent when a recovery code passed a sign-in or a reauthentication.
+
+Arguments: ``user_id`` and ``remaining``, how many unused codes are left.
+Send the user an email from here: a code they did not use means someone else
+has their password and their codes.
 """

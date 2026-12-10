@@ -1051,8 +1051,10 @@ class ChangePassword(PasswordChangeView):
         return response
 ```
 
-`revoke_other_sessions` needs Cross Auth's [session engine](#sessions). With
-another engine, revoke the tokens through the storage:
+With [two-factor authentication](#how-sign-in-works) on, call it outside a
+transaction. `revoke_other_sessions` needs Cross Auth's
+[session engine](#sessions). With another engine, revoke the tokens through the
+storage:
 
 ```python
 from django.utils import timezone
@@ -1328,13 +1330,15 @@ and has to sign in and connect the provider instead.
   lets those sessions work again.
 - **Transactions.** Each step commits on its own. Cross Auth's views opt out of
   `ATOMIC_REQUESTS`, and raise `ImproperlyConfigured` if they run inside another
-  transaction, such as one opened by middleware. Accounts storage captures the
-  user model's write alias at construction and requires `SocialAccount` to share
-  it. Each storage uses its captured authoritative write alias for reads,
-  mutations, transactions and commit callbacks, rather than following later
-  routing changes or reading from replicas. Custom user factories must use
-  [the supplied `using` alias](#custom-user-models) to join the signup
-  transaction.
+  transaction, such as one opened by middleware. The
+  [2FA](#two-factor-authentication) views do not raise there, but rely on each
+  step committing just the same: do not wrap them in a transaction. Accounts
+  storage captures the user model's write alias at construction and requires
+  `SocialAccount` to share it. Each storage uses its captured authoritative
+  write alias for reads, mutations, transactions and commit callbacks, rather
+  than following later routing changes or reading from replicas. Custom user
+  factories must use [the supplied `using` alias](#custom-user-models) to join
+  the signup transaction.
 - **Concurrency.** A database constraint gives each Google account one owner,
   and sign-in state is consumed by exactly one request. When two first sign-ins
   with the same email finish at once, one creates the user and the other shows
@@ -1347,14 +1351,240 @@ and has to sign in and connect the provider instead.
   [`PROVIDER_TOKENS`](#provider-tokens). Without it, only the provider account
   ID, its email, and whether the provider verified it are kept.
 
-## Multi-factor authentication
+## Two-factor authentication
 
-Cross Auth's Google sign-in calls `django.contrib.auth.login()` directly. If
-your project requires a second factor at sign-in, through `django-otp`,
-`django-two-factor-auth`, `django-allauth`'s MFA or your own middleware, Google
-sign-in would skip it. Do not enable Cross Auth in such projects yet. Django's
-`check` command warns (`cross_auth.W001`) when it finds well-known MFA apps; it
-cannot detect every setup.
+Cross Auth can ask users for a code from an authenticator app at every sign-in:
+Google sign-in, Django's own password login, the admin, and any other `login()`
+call. Recovery codes cover a lost phone. The rules are the same as on FastAPI
+(see [Two-Factor Authentication](/docs/two-factor)).
+
+### Turn it on
+
+```python
+# settings.py
+CROSS_AUTH = {
+    # ...
+    "MFA": {
+        "issuer": "Acme",  # the name authenticator apps show
+        # Optional:
+        # "require_for_providers": False,  # don't challenge Google sign-ins
+        # "requires_mfa": "core.mfa.requires_mfa",  # your own rule
+        # "encrypt": "core.crypto.encrypt", "decrypt": "core.crypto.decrypt",
+    },
+}
+SESSION_ENGINE = "cross_auth.django.sessions"  # required with MFA
+MIDDLEWARE = [
+    # ...
+    "cross_auth.django.sessions.SessionMiddleware",
+    # ...
+    "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "cross_auth.django.mfa.MFAMiddleware",
+    # ...
+]
+```
+
+Run `migrate` (migration `0005_mfa` adds `MFAFactor` and `RecoveryCode`).
+Switching `SESSION_ENGINE` from `db` or `cached_db` signs every user out once.
+`check` reports a missing or misplaced middleware (`cross_auth.E006`) and the
+wrong session engine (`cross_auth.E008`).
+
+TOTP secrets are encrypted with keys derived from `SECRET_KEY`; rotating it
+through `SECRET_KEY_FALLBACKS` keeps them readable. A secret under a fallback
+key is encrypted again with `SECRET_KEY` the next time its authenticator's code
+is accepted. Keep the old key in `SECRET_KEY_FALLBACKS` until every process runs
+with the new `SECRET_KEY` and every authenticator has been used since, which is
+longer than sessions need it: once it is removed, an authenticator still under
+it stops working (see
+[Rotating the encryption keys](/docs/two-factor#rotating-the-encryption-keys)).
+
+`requires_mfa` receives the native user and the provider ID of a Cross Auth
+sign-in, or `None` for Django's own logins. To require 2FA for staff:
+
+```python
+# core/mfa.py
+from cross_auth.django.models import MFAFactor
+
+
+def requires_mfa(user, login_method):
+    return user.is_staff or MFAFactor.objects.filter(user=user).exists()
+```
+
+```python
+# settings.py
+CROSS_AUTH = {
+    # ...
+    "MFA": {
+        "issuer": "Acme",
+        "requires_mfa": "core.mfa.requires_mfa",
+        # Staff who sign in with a password have no provider that verified
+        # their email: let them turn 2FA on all the same.
+        "allow_unverified_email": True,
+    },
+}
+```
+
+A user it requires 2FA for who has no factor sets one up as they sign in: the
+verify page shows them a new authenticator key, checks its first code, shows
+their recovery codes and then finishes the login. Once the first code checks out
+they are signed out of their other sessions, which signed in without a second
+factor.
+
+Turning 2FA on needs a connected provider account that verified the user's
+email, here as on a settings page. Without `allow_unverified_email`, a user who
+has none gets `email_not_verified` on the verify page and cannot sign in, which
+is every user who only has a password. Set it when your users cannot sign
+themselves up with someone else's address, as with staff accounts you create.
+Verifying the email of a user who only has a password is planned
+([#40](https://github.com/usecross/cross-auth/issues/40)); the flag is then no
+longer needed for them.
+
+### How sign-in works
+
+- **Google sign-in** does not log in a user who needs a code. The callback
+  redirects to the verify page: `cross_auth:mfa_verify` (`auth/mfa/verify`), a
+  plain page Cross Auth ships, or your own (see below).
+- **Django's own logins** (`LoginView`, the admin, `PasswordResetConfirmView`,
+  any `login()` or `alogin()`): a `user_logged_in` receiver takes the user back
+  out of the session before it is saved, and `MFAMiddleware` replaces the view's
+  response with a redirect to the verify page, keeping the view's redirect
+  target as `next`. Requests that are not page navigations get
+  `401 {"error": "mfa_required", "methods": [...], "verify_url": ...}`, with
+  `"enrollment_required": true` for a user who has to set 2FA up first.
+- While such a login waits, the session is anonymous. It keeps what it held
+  before the login, as `login()` keeps an anonymous session's data. If the user
+  was already signed in when they logged in again, that session is ended as a
+  logout ends it, so its data is not left for the next user of the browser.
+- The verify page restores the login once the code checks out, records the
+  method in the session's `mfa_method`, updates `last_login` and sends
+  `mfa_verified`.
+- A password login waiting for its code ends when the user's password changes,
+  and every waiting sign-in ends when `revoke_other_sessions()` signs the user
+  out elsewhere: the verify page then says the sign-in has expired.
+- Call `revoke_other_sessions()` and `confirm_totp_enrollment()` outside a
+  transaction. Inside one, such as the one `ATOMIC_REQUESTS` opens around a
+  view, other requests see that the user's waiting sign-ins have ended only once
+  it commits, so a sign-in that finishes just before the commit can still go
+  through. Mark the view with
+  [`non_atomic_requests`](https://docs.djangoproject.com/en/5.2/topics/db/transactions/#django.db.transaction.non_atomic_requests)
+  to rule that out.
+
+So for a user with 2FA, `user_logged_in` means the password passed;
+`mfa_verified` means a full sign-in. Code that runs in a login view after
+`login()` still runs before the second factor.
+
+### Your own verify page
+
+Point `verify_url` at your page, by URL name or path, and every sign-in that
+waits for a code goes there instead of Cross Auth's page:
+
+```python
+CROSS_AUTH = {
+    # ...
+    "MFA": {"issuer": "Acme", "verify_url": "two_factor_verify"},
+}
+```
+
+Your view reads the waiting sign-in with `get_pending_mfa()` and renders a form
+for each of its `methods`. The forms post `code` or `recovery_code`, and `next`,
+to `cross_auth:mfa_verify`, which finishes the sign-in. A wrong code comes back
+to your page with `?error=` (such as `invalid_code` or `mfa_locked`) and `next`.
+
+```python
+from django.shortcuts import render
+
+from cross_auth.django.mfa import get_pending_mfa
+
+
+def two_factor_verify(request):
+    return render(
+        request,
+        "two_factor_verify.html",
+        {
+            # None: expired, sign in again. Else its methods ("totp",
+            # "recovery_code"), enrollment_required and enrolled.
+            "pending": get_pending_mfa(request),
+            "error": request.GET.get("error"),
+            "next": request.GET.get("next", ""),
+        },
+    )
+```
+
+The view needs no login: the user is not signed in yet. Under
+`LoginRequiredMiddleware`, mark it with `login_not_required`.
+
+When `pending.enrollment_required` is true, the user has no authenticator and
+your `requires_mfa` asks for one, so the page sets it up instead of asking for a
+code. On this page `start_totp_enrollment(request)` and
+`confirm_totp_enrollment(request, enrollment_id=..., code=...)` (see
+[Settings pages](#settings-pages)) act for the waiting sign-in, as do the JSON
+views `auth/mfa/totp/enroll` and `auth/mfa/totp/confirm`. Show the recovery
+codes that confirming returns, then post to `cross_auth:mfa_verify` without a
+code to finish the login; `pending.enrolled` is true once only that post is
+left. They act for the browser's newest sign-in: the waiting one, unless a user
+has signed in since it started, and `get_pending_mfa` then returns `None` for
+the waiting one. See [Requiring 2FA](/docs/two-factor#requiring-2fa) for what
+else holds.
+
+### Settings pages
+
+Cross Auth ships the JSON views and Python functions; you build the page. The
+views are the FastAPI router's routes under the same prefix: `auth/mfa`,
+`auth/mfa/totp/enroll`, `auth/mfa/totp/confirm`, `auth/mfa/recovery-codes`,
+`auth/mfa/factors/<id>/remove` and `auth/reauthenticate`. They keep Django's
+CSRF protection. The same operations as functions, for server-rendered pages:
+
+```python
+from cross_auth.django.mfa import (
+    confirm_totp_enrollment,
+    get_mfa_status,
+    reauthenticate,
+    reauthentication_required,
+    regenerate_recovery_codes,
+    remove_mfa_factor,
+    start_totp_enrollment,
+)
+
+
+@login_required
+@reauthentication_required("/settings/confirm-identity/")
+def start_2fa(request):
+    enrollment = start_totp_enrollment(request, name="Authenticator app")
+    # Render enrollment.otpauth_uri as a QR code; show enrollment.secret too.
+    ...
+```
+
+Changes need a sign-in or `reauthenticate()` in the last five minutes; otherwise
+they raise `ReauthenticationRequired`. Passwords are checked with Django's
+`check_password()`. `reauthenticate()` counts each attempt toward
+[its limit](/docs/two-factor#turning-2fa-on-and-off) in the database, inside the
+caller's transaction: catch the `CrossAuthException` a wrong proof raises, as
+the built-in view does. If it escapes a transaction, such as the one
+`ATOMIC_REQUESTS` opens, the rollback undoes the count. Enrolling needs a
+connected provider account that verified the user's email
+(`"allow_unverified_email": True` turns that off). Built-in HTML settings pages
+are planned ([#126](https://github.com/usecross/cross-auth/issues/126)).
+
+`@mfa_required` works like `login_required`, and also needs the session's
+sign-in to have passed 2FA.
+
+### Signals and tests
+
+`mfa_verified`, `mfa_verification_failed`, `mfa_factor_added`,
+`mfa_factor_removed`, `recovery_codes_regenerated` and `recovery_code_used` in
+`cross_auth.django.signals`. A login that sets 2FA up also sends
+`before_session_revoke` when its first code checks out, and `session_revoked` if
+that signed any session out, both with the scope `"others"` and the login's
+user, as `revoke_other_sessions()` does for the signed-in one.
+
+`client.login()` and `client.force_login()` leave a user with a factor
+anonymous. Use `cross_auth.django.test.login_with_mfa(client, user)`.
+
+### Other MFA apps
+
+Cross Auth does not read the devices of `django-otp`, `django-two-factor-auth`
+or `django-allauth`'s MFA. With one of them installed, `check` warns
+(`cross_auth.W001`): use Cross Auth's `MFA`, or the other app without Cross Auth
+sign-in.
 
 ## Deploying to production
 
@@ -1377,11 +1607,11 @@ cannot detect every setup.
 
 ### Expired sign-in state
 
-`DjangoSecondaryStorage.get()` and `pop()` treat expired values as absent, so
-expiry does not depend on a cleanup job. `set()` no longer sweeps unrelated
-expired rows from `cross_auth_expiringvalue` on each write. Reclaim those rows
-by calling `clear_expired()` from your own scheduled management command or
-periodic task, with Django initialized:
+`DjangoSecondaryStorage.get()`, `pop()` and `increment()` treat expired values
+as absent, so expiry does not depend on a cleanup job. `set()` no longer sweeps
+unrelated expired rows from `cross_auth_expiringvalue` on each write. Reclaim
+those rows by calling `clear_expired()` from your own scheduled management
+command or periodic task, with Django initialized:
 
 ```python
 from cross_auth.django.storage import DjangoSecondaryStorage

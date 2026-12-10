@@ -21,6 +21,10 @@ def calculate_s256_challenge(verifier: str) -> str:
 def validate_pkce(
     stored_challenge: str, stored_method: str, received_verifier: str
 ) -> bool:
+    """Return whether ``received_verifier`` matches the stored S256 challenge.
+
+    Raises ``ValueError`` for a ``stored_method`` other than ``"S256"``.
+    """
     if stored_method != "S256":
         raise ValueError("Unsupported code challenge method")
 

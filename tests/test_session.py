@@ -2,34 +2,30 @@ import string
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from typing import LiteralString, cast
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import bcrypt
 import pytest
+import time_machine
 from cross_web import HTTPRequest, TestingHTTPRequestAdapter
 
-from cross_auth import AccountsStorage, SessionStorage
+from cross_auth import AccountsStorage, SessionConfig, SessionStorage, User
 from cross_auth._password import (
     DEFAULT_PASSWORD_HASHER,
     _check_password,
     _verify_password,
     authenticate,
-    hash_password,
 )
 from cross_auth._session import (
-    SessionConfig,
     clean_ip,
     clean_session_metadata,
     clean_user_agent,
     create_session,
-    delete_session,
-    get_current_user,
     get_session,
     make_clear_cookie,
     make_session_cookie,
     request_metadata,
 )
-from cross_auth._storage import User
 from cross_auth._token_format import is_well_formed
 from cross_auth.exceptions import CrossAuthException
 
@@ -37,7 +33,7 @@ TEST_PASSWORD = "password123"  # noqa: S105
 
 
 def test_verify_password_accepts_only_the_right_password_for_a_real_hash():
-    user = cast(User, Mock(hashed_password=hash_password(TEST_PASSWORD)))
+    user = cast(User, Mock(hashed_password=DEFAULT_PASSWORD_HASHER.hash(TEST_PASSWORD)))
 
     assert _verify_password(user, TEST_PASSWORD, DEFAULT_PASSWORD_HASHER) is True
     assert _verify_password(user, "wrong-password", DEFAULT_PASSWORD_HASHER) is False
@@ -72,18 +68,19 @@ def test_verify_password_rejects_a_hash_bcrypt_cannot_read():
     assert _verify_password(user, TEST_PASSWORD, DEFAULT_PASSWORD_HASHER) is False
 
 
-def test_hash_password_makes_a_hash_authenticate_verifies():
-    hashed = hash_password("a new password")
+def test_the_default_hasher_makes_a_hash_authenticate_verifies():
+    hashed = DEFAULT_PASSWORD_HASHER.hash("a new password")
 
     assert _check_password("a new password", hashed, DEFAULT_PASSWORD_HASHER)
     assert not _check_password("another password", hashed, DEFAULT_PASSWORD_HASHER)
 
 
-def test_hash_password_takes_72_bytes_and_refuses_more():
-    assert _check_password("x" * 72, hash_password("x" * 72), DEFAULT_PASSWORD_HASHER)
+def test_the_default_hasher_takes_72_bytes_and_refuses_more():
+    hashed = DEFAULT_PASSWORD_HASHER.hash("x" * 72)
+    assert _check_password("x" * 72, hashed, DEFAULT_PASSWORD_HASHER)
 
     with pytest.raises(CrossAuthException) as exc:
-        hash_password("é" * 36 + "x")
+        DEFAULT_PASSWORD_HASHER.hash("é" * 36 + "x")
 
     assert exc.value.error == "password_too_long"
 
@@ -282,7 +279,6 @@ def test_request_metadata(
 
 
 def test_sessions_issued_before_token_prefix_still_resolve(
-    accounts_storage: AccountsStorage,
     session_storage: SessionStorage,
 ):
     """Setting token_prefix changes new tokens only. Lookups hash whatever
@@ -293,15 +289,6 @@ def test_sessions_issued_before_token_prefix_still_resolve(
     retrieved = get_session(session_token, session_storage, config)
     assert retrieved is not None
     assert retrieved.id == session_record.id
-
-    cookie_request = _make_request({"session_id": session_token})
-    bearer_request = HTTPRequest(
-        TestingHTTPRequestAdapter(headers={"Authorization": f"Bearer {session_token}"})
-    )
-    for request in (cookie_request, bearer_request):
-        user = get_current_user(request, session_storage, accounts_storage, config)
-        assert user is not None
-        assert user.email == "test@example.com"
 
 
 def test_get_session(session_storage: SessionStorage):
@@ -317,8 +304,7 @@ def test_get_session_expired(session_storage: SessionStorage):
     session_id, session = create_session("test-user", session_storage, max_age=1)
 
     future = datetime(2099, 1, 1, tzinfo=timezone.utc)
-    with patch("cross_auth._session.datetime") as mock_dt:
-        mock_dt.now.return_value = future
+    with time_machine.travel(future, tick=False):
         result = get_session(session_id, session_storage)
 
     assert result is None
@@ -328,20 +314,6 @@ def test_get_session_expired(session_storage: SessionStorage):
 def test_get_session_not_found(session_storage: SessionStorage):
     result = get_session("nonexistent-id", session_storage)
     assert result is None
-
-
-def test_delete_session(session_storage: SessionStorage):
-    session_id, session = create_session("test-user", session_storage)
-
-    delete_session(session_id, session_storage)
-
-    result = get_session(session_id, session_storage)
-    assert result is None
-    assert session.revoked_at is not None
-
-
-def test_delete_session_not_found(session_storage: SessionStorage):
-    delete_session("nonexistent-id", session_storage)
 
 
 def test_make_session_cookie():
@@ -395,83 +367,3 @@ def test_make_clear_cookie():
     assert cookie.max_age == 0
     assert cookie.path == "/app"
     assert cookie.domain == "example.com"
-
-
-def _make_request(cookies: dict[str, str] | None = None) -> HTTPRequest:
-    return HTTPRequest(TestingHTTPRequestAdapter(cookies=cookies))
-
-
-def test_get_current_user(
-    accounts_storage: AccountsStorage,
-    session_storage: SessionStorage,
-):
-    session_id, _ = create_session("test", session_storage)
-    request = _make_request({"session_id": session_id})
-
-    user = get_current_user(request, session_storage, accounts_storage)
-
-    assert user is not None
-    assert user.email == "test@example.com"
-
-
-def test_get_current_user_no_cookie(
-    accounts_storage: AccountsStorage,
-    session_storage: SessionStorage,
-):
-    request = _make_request()
-
-    result = get_current_user(request, session_storage, accounts_storage)
-
-    assert result is None
-
-
-def test_get_current_user_invalid_session(
-    accounts_storage: AccountsStorage,
-    session_storage: SessionStorage,
-):
-    request = _make_request({"session_id": "nonexistent"})
-
-    result = get_current_user(request, session_storage, accounts_storage)
-
-    assert result is None
-
-
-def test_get_current_user_expired_session(
-    accounts_storage: AccountsStorage,
-    session_storage: SessionStorage,
-):
-    session_id, _ = create_session("test", session_storage, max_age=1)
-    request = _make_request({"session_id": session_id})
-
-    future = datetime(2099, 1, 1, tzinfo=timezone.utc)
-    with patch("cross_auth._session.datetime") as mock_dt:
-        mock_dt.now.return_value = future
-        result = get_current_user(request, session_storage, accounts_storage)
-
-    assert result is None
-
-
-def test_get_current_user_user_not_found(
-    accounts_storage: AccountsStorage,
-    session_storage: SessionStorage,
-):
-    session_id, _ = create_session("nonexistent-user", session_storage)
-    request = _make_request({"session_id": session_id})
-
-    result = get_current_user(request, session_storage, accounts_storage)
-
-    assert result is None
-
-
-def test_get_current_user_custom_cookie_name(
-    accounts_storage: AccountsStorage,
-    session_storage: SessionStorage,
-):
-    session_id, _ = create_session("test", session_storage)
-    config: SessionConfig = {"cookies": {"name": "my_session"}}
-    request = _make_request({"my_session": session_id})
-
-    user = get_current_user(request, session_storage, accounts_storage, config)
-
-    assert user is not None
-    assert user.email == "test@example.com"

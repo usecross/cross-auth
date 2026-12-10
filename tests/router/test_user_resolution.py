@@ -5,7 +5,7 @@ import respx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from cross_auth._storage import AccountsStorage, SecondaryStorage, SessionStorage
+from cross_auth import AccountsStorage, SecondaryStorage, SessionStorage
 from cross_auth.hooks import AfterOAuthCallbackEvent
 
 from .conftest import (
@@ -101,7 +101,7 @@ def _sign_in_client(
     account_linking_enabled: bool,
 ) -> TestClient:
     auth = _build_auth(
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         providers=[provider],

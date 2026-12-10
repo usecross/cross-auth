@@ -17,7 +17,14 @@ import pytest
 from pwdlib import PasswordHash
 from pwdlib.hashers.argon2 import Argon2Hasher
 
-from cross_auth import BcryptPasswordHasher, Context, PasswordHasher
+from cross_auth import (
+    AccountsStorage,
+    BcryptPasswordHasher,
+    Context,
+    PasswordHasher,
+    SecondaryStorage,
+    User,
+)
 from cross_auth._password import (
     _MAX_HASHER_STATES,
     DEFAULT_PASSWORD_HASHER,
@@ -25,7 +32,6 @@ from cross_auth._password import (
     _hasher_states,
     _verify_password,
 )
-from cross_auth._storage import AccountsStorage, SecondaryStorage, User
 
 from .conftest import TEST_PASSWORD
 

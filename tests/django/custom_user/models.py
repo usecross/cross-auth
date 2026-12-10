@@ -1,16 +1,21 @@
 import uuid
 from collections.abc import Mapping
-from typing import Any, ClassVar
+from typing import Any, ClassVar, TypeVar
 
 from django.contrib.auth.base_user import AbstractBaseUser, BaseUserManager
 from django.contrib.auth.models import PermissionsMixin
 from django.db import models
 
 
-class UserManager(BaseUserManager["User"]):
+_UserT = TypeVar("_UserT", bound="User")
+
+
+# Generic over the user model, like Django's own UserManager in django-stubs, so
+# it fits Model.objects, which the stubs declare as Manager[Self].
+class UserManager(BaseUserManager[_UserT]):
     def create_user(
         self, email: str, display_name: str, password: str | None = None
-    ) -> "User":
+    ) -> _UserT:
         user = self.model(email=self.normalize_email(email), display_name=display_name)
         user.set_password(password)
         user.save(using=self._db)
@@ -32,6 +37,13 @@ class User(AbstractBaseUser, PermissionsMixin):
     objects = UserManager()
 
 
+def user_manager(using: str | None = None) -> UserManager[User]:
+    """User.objects as its UserManager; type checkers see only Manager[User]."""
+    manager = User.objects.db_manager(using)
+    assert isinstance(manager, UserManager)
+    return manager
+
+
 def create_user(
     *,
     email: str,
@@ -39,6 +51,6 @@ def create_user(
     extra_fields: Mapping[str, Any],
     using: str,
 ) -> User:
-    return User.objects.db_manager(using).create_user(
+    return user_manager(using).create_user(
         email, display_name=user_info.get("name") or email.split("@")[0]
     )

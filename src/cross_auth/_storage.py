@@ -12,7 +12,17 @@ DisconnectResult = Literal["disconnected", "not_found", "last_login_method"]
 SessionStatus = Literal["active", "expired", "revoked"]
 
 CommitCallback = Callable[[], None]
-"""Work to run once a storage write is durable, such as after hooks."""
+"""Work to run once a storage write is durable, such as after hooks.
+
+Core passes one to a storage's ``on_commit`` after a successful write, to
+deliver its after hooks. An adapter whose operations commit before returning
+calls it immediately. An adapter whose writes join an application transaction
+calls it after the outermost transaction commits (not after an inner
+savepoint) and drops it if that transaction rolls back, so no after hook
+reports a change that did not last. Let the callback's exceptions propagate;
+they cannot undo the committed write.
+"""
+
 SessionListOrder = Literal[
     "updated_at_desc",
     "updated_at_asc",
@@ -150,6 +160,15 @@ class SecondaryStorage(Protocol):
         """Atomically get and delete a key. Returns None if key doesn't exist."""
         ...
 
+    def increment(self, key: str, ttl: int) -> int:
+        """Atomically add one to a counter and return the new count.
+
+        A missing or expired key starts at 1 and expires ``ttl`` seconds later;
+        incrementing does not extend it. The expiry must be enforced: for an
+        attempt counter it is the only thing that ends the lockout.
+        """
+        ...
+
 
 class SessionRecord(Protocol):
     @property
@@ -188,6 +207,12 @@ class SessionRecord(Protocol):
     @property
     def login_method(self) -> str | None:
         """How the user signed in: ``"password"``, ``"device"`` or a provider's id."""
+        ...
+
+    @property
+    def mfa_method(self) -> str | None:
+        """The second factor the sign-in passed: ``"totp"``, ``"recovery_code"``
+        or ``None`` when it needed none."""
         ...
 
     @property
@@ -245,6 +270,7 @@ class SessionStorage(Protocol):
         ip: str | None = None,
         last_active_at: AwareDatetime | None = None,
         login_method: str | None = None,
+        mfa_method: str | None = None,
     ) -> SessionRecord: ...
 
     def get(
@@ -316,15 +342,7 @@ class SessionStorage(Protocol):
         ...
 
     def on_commit(self, callback: CommitCallback) -> None:
-        """Run callback once the writes this storage just returned are committed.
-
-        Core calls this after a successful write to deliver its after hooks.
-        An adapter whose operations commit before returning calls callback
-        immediately. An adapter whose writes join an application transaction
-        calls it after the outermost transaction commits (not after an inner
-        savepoint) and drops it if that transaction rolls back. Let callback
-        exceptions propagate; they cannot undo the committed write.
-        """
+        """Run callback once the write is committed; see ``CommitCallback``."""
         ...
 
 
@@ -384,7 +402,13 @@ class SocialAccountCreate(TypedDict):
 
 
 class AccountsStorage(Protocol):
-    def find_user_by_email(self, email: str) -> User | None: ...
+    def find_user_by_email(self, email: str) -> User | None:
+        """Return the user with this email, or None.
+
+        Raise when several users have it instead of selecting an arbitrary
+        one: a sign-in must not attach a provider identity to the wrong user.
+        """
+        ...
 
     def find_user_by_id(self, id: Any) -> User | None: ...
 
@@ -506,13 +530,171 @@ class AccountsStorage(Protocol):
         ...
 
     def on_commit(self, callback: CommitCallback) -> None:
-        """Run callback once the writes this storage just returned are committed.
+        """Run callback once the write is committed; see ``CommitCallback``."""
+        ...
 
-        Core calls this after a successful write to deliver its after hooks.
-        An adapter whose operations commit before returning calls callback
-        immediately. An adapter whose writes join an application transaction
-        calls it after the outermost transaction commits (not after an inner
-        savepoint) and drops it if that transaction rolls back. Let callback
-        exceptions propagate; they cannot undo the committed write.
+
+@runtime_checkable
+class ReadSessionStorage(Protocol):
+    """An accounts storage that can read users in a caller's database session.
+
+    ``authenticate_session_token(..., db_session=...)`` needs one; other
+    accounts storages need not implement it.
+    """
+
+    def with_read_session(self, session: Any) -> AccountsStorage:
+        """Return a storage whose user lookups run in ``session``.
+
+        The users it returns belong to ``session``. Never commit or close
+        ``session``: the caller owns it.
         """
+        ...
+
+
+class MFAFactor(Protocol):
+    """A second factor a user has confirmed, such as an authenticator app."""
+
+    @property
+    def id(self) -> Any: ...
+
+    @property
+    def user_id(self) -> Any: ...
+
+    @property
+    def type(self) -> str:
+        """``"totp"``; later also ``"webauthn"``."""
+        ...
+
+    @property
+    def name(self) -> str | None: ...
+
+    @property
+    def data(self) -> Mapping[str, Any]:
+        """The type's own fields. TOTP keeps its encrypted ``secret`` here."""
+        ...
+
+    @property
+    def last_used_step(self) -> int | None:
+        """The last TOTP time step accepted, so a code is never used twice."""
+        ...
+
+    @property
+    def created_at(self) -> AwareDatetime: ...
+
+    @property
+    def last_used_at(self) -> AwareDatetime | None: ...
+
+    @property
+    def failed_attempts(self) -> int: ...
+
+    @property
+    def locked_until(self) -> AwareDatetime | None: ...
+
+
+class MFAStorage(Protocol):
+    """Stores second factors and recovery codes. It holds no 2FA rules.
+
+    Cross Auth's ``_mfa`` module decides everything; a storage only reads and
+    writes rows. Each method commits before it returns, or joins the
+    application's transaction, as Django's storage does inside ``atomic()``:
+    then a successful return is not durable until that transaction commits,
+    and a rollback undoes it, a new factor and its recovery codes included.
+
+    ``create_factor``, ``delete_factor``, ``replace_recovery_codes``,
+    ``record_failure``, ``lock`` and ``reset_failures`` each run in one
+    transaction that first locks something per user, such as the user row,
+    so that two of them for the same user run one after the other. A new
+    factor copies the lockout state, so changing that state under the same
+    lock keeps every factor's copy alike.
+
+    Take that user lock before any factor or recovery-code row, in every
+    method that writes them, ``claim_totp_step`` and ``use_recovery_code``
+    included, whenever the write may hold its row locks past the call, as in
+    an application's transaction. A passing code resets the failures next,
+    under the user lock, so a write that held a factor or code row first
+    could deadlock with one that holds the user lock and waits for that row.
+    """
+
+    def list_factors(self, user_id: Any) -> Sequence[MFAFactor]: ...
+
+    def create_factor(
+        self,
+        *,
+        user_id: Any,
+        type: str,
+        name: str | None,
+        data: Mapping[str, Any],
+        created_at: AwareDatetime,
+        last_used_step: int | None = None,
+        recovery_code_hashes: Sequence[str] = (),
+    ) -> tuple[MFAFactor, bool]:
+        """Add a factor; return it and whether it is the user's first.
+
+        For the first factor, also replace the user's recovery codes with
+        ``recovery_code_hashes``, in the same transaction.
+        """
+        ...
+
+    def delete_factor(self, *, user_id: Any, factor_id: Any) -> int | None:
+        """Delete the user's factor; return how many factors they have left.
+
+        ``None`` if no such factor is theirs. Deleting the last factor deletes
+        the user's recovery codes with it.
+        """
+        ...
+
+    def claim_totp_step(
+        self,
+        factor_id: Any,
+        *,
+        step: int,
+        used_at: AwareDatetime,
+        data: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Atomically record ``step`` as used, if it is later than the stored one.
+
+        Set ``last_used_step`` and ``last_used_at`` only when ``last_used_step``
+        is null or less than ``step``. Return whether the row changed, so two
+        requests with the same code cannot both succeed. ``data``, when given,
+        replaces the factor's ``data`` in the same write: its secret,
+        encrypted again with the current key.
+        """
+        ...
+
+    def record_failure(self, user_id: Any) -> int:
+        """Atomically add one to the user's failed attempts and return the count.
+
+        The count is kept on every factor row of the user.
+        """
+        ...
+
+    def lock(self, user_id: Any, *, until: AwareDatetime) -> None:
+        """Set ``locked_until`` on the user's factors and reset the count."""
+        ...
+
+    def reset_failures(self, user_id: Any) -> None:
+        """Reset the failed attempts and clear ``locked_until``."""
+        ...
+
+    def count_recovery_codes(self, user_id: Any) -> int:
+        """How many of the user's recovery codes are unused."""
+        ...
+
+    def replace_recovery_codes(
+        self, user_id: Any, code_hashes: Sequence[str], *, created_at: AwareDatetime
+    ) -> bool:
+        """Delete the user's recovery codes and store these hashes instead.
+
+        Change nothing and return ``False`` when the user has no factor.
+        """
+        ...
+
+    def use_recovery_code(
+        self, user_id: Any, code_hash: str, *, used_at: AwareDatetime
+    ) -> bool:
+        """Atomically mark an unused code as used; return whether one was."""
+        ...
+
+    def on_commit(self, callback: CommitCallback) -> None:
+        """Run callback once the write is committed; see ``CommitCallback``."""
         ...

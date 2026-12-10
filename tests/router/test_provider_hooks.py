@@ -7,10 +7,8 @@ from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 import pytest
 import respx
-from cross_auth._context import Context
-from cross_auth._storage import AccountsStorage, SecondaryStorage
-from cross_auth.utils._response import Response
-from cross_web import HTTPRequest
+from cross_auth import AccountsStorage, Context, SecondaryStorage
+from cross_web import HTTPRequest, Response
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -102,7 +100,7 @@ def client(
     hooked_provider: HookedFakeProvider,
 ) -> Generator[TestClient, None, None]:
     auth = _build_auth(
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         providers=[hooked_provider],

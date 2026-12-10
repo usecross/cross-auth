@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from cross_auth._clients import OAuthClient
+from cross_auth import OAuthClient
 
 
 def client(uri, application_type="web"):

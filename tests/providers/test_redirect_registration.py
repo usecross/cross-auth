@@ -7,10 +7,8 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 from cross_web import HTTPRequest, TestingHTTPRequestAdapter
 
-from cross_auth import OAuthClient, OAuthServer
+from cross_auth import Config, Context, OAuthClient, OAuthServer
 from cross_auth._auth_flow import start_link_flow, start_token_flow
-from cross_auth._context import Context
-from cross_auth._config import Config
 
 
 CALLBACK = "http://valid-frontend.com/callback"

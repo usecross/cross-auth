@@ -18,8 +18,8 @@ from sqlalchemy import inspect
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session
 
+from cross_auth import SessionStorage
 from cross_auth._session import create_session, get_session
-from cross_auth._storage import SessionStorage
 from cross_auth.exceptions import InvalidCursorError
 
 from .models import (

@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>Two-factor authentication</title>
+  </head>
+  <body>
+    <h1>Two-factor authentication</h1>
+    {% if error == "invalid_code" %}
+      <p role="alert">That code is not correct. Try again.</p>
+    {% elif error == "mfa_locked" %}
+      <p role="alert">Too many wrong codes. Wait a few minutes, then sign in again.</p>
+    {% elif error == "mfa_enrollment_required" %}
+      <p role="alert">Set up two-factor authentication to finish signing in.</p>
+    {% elif error == "email_not_verified" %}
+      <p role="alert">This account must turn on two-factor authentication, which needs a verified email address.</p>
+    {% elif error == "enrollment_not_found" %}
+      <p role="alert">That took too long. Add the new key below to your authenticator app.</p>
+    {% elif error %}
+      <p role="alert">This sign-in has expired.</p>
+    {% endif %}
+    {% if recovery_codes %}
+      <p>Two-factor authentication is on. Save these recovery codes: each one signs you in once if you lose your authenticator app, and they are not shown again.</p>
+      <ul>
+        {% for recovery_code in recovery_codes %}
+          <li><code>{{ recovery_code }}</code></li>
+        {% endfor %}
+      </ul>
+      {% if expired %}
+        <p><a href="{{ login_url }}">Sign in again</a></p>
+      {% else %}
+        <form method="post" action="{% url 'cross_auth:mfa_verify' %}">
+          {% csrf_token %}
+          <input type="hidden" name="next" value="{{ next }}">
+          <button type="submit">I have saved them: continue</button>
+        </form>
+      {% endif %}
+    {% elif expired %}
+      <p><a href="{{ login_url }}">Sign in again</a></p>
+    {% elif enrolled %}
+      <p>Two-factor authentication is on.</p>
+      <form method="post" action="{% url 'cross_auth:mfa_verify' %}">
+        {% csrf_token %}
+        <input type="hidden" name="next" value="{{ next }}">
+        <button type="submit">Continue</button>
+      </form>
+    {% elif enrollment %}
+      <p>This account must turn on two-factor authentication to sign in. Add this key to an authenticator app, then enter the code the app shows.</p>
+      <p><code>{{ enrollment.secret }}</code></p>
+      <p><a href="{{ enrollment.otpauth_uri }}">Open in an authenticator app on this device</a></p>
+      <form method="post" action="{% url 'cross_auth:mfa_verify' %}">
+        {% csrf_token %}
+        <input type="hidden" name="next" value="{{ next }}">
+        <input type="hidden" name="enrollment_id" value="{{ enrollment.enrollment_id }}">
+        <label for="mfa-code">Code from your authenticator app</label>
+        <input id="mfa-code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" required autofocus>
+        <button type="submit">Turn on</button>
+      </form>
+    {% else %}
+      {% if "totp" in methods %}
+        <form method="post" action="{% url 'cross_auth:mfa_verify' %}">
+          {% csrf_token %}
+          <input type="hidden" name="next" value="{{ next }}">
+          <label for="mfa-code">Code from your authenticator app</label>
+          <input id="mfa-code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" required autofocus>
+          <button type="submit">Verify</button>
+        </form>
+      {% endif %}
+      {% if "recovery_code" in methods %}
+        <details>
+          <summary>Use a recovery code</summary>
+          <form method="post" action="{% url 'cross_auth:mfa_verify' %}">
+            {% csrf_token %}
+            <input type="hidden" name="next" value="{{ next }}">
+            <label for="mfa-recovery-code">Recovery code</label>
+            <input id="mfa-recovery-code" name="recovery_code" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+            <button type="submit">Verify</button>
+          </form>
+        </details>
+      {% endif %}
+    {% endif %}
+  </body>
+</html>

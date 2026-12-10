@@ -98,7 +98,7 @@ class OAuthClient(BaseModel):
         """Match original URI strings without decoding or normalizing them."""
         try:
             parsed = _parse_redirect(uri, self.application_type)
-        except (ValueError, UnicodeError):
+        except ValueError:
             return False
 
         if uri in self.redirect_uris:

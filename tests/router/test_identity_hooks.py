@@ -12,12 +12,9 @@ from __future__ import annotations
 
 from dataclasses import FrozenInstanceError, replace
 from typing import Any, Callable, TypedDict
-from urllib.parse import parse_qs, urlparse
 
 import pytest
 import respx
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 
 from cross_auth.fastapi import CrossAuth
 from cross_auth.exceptions import CrossAuthException
@@ -43,41 +40,18 @@ from tests.conftest import (
 
 from .conftest import (
     LEGACY_APP_OAUTH_SERVER,
+    LINK_CODE_CHALLENGE,
     FakeProvider,
+    add_other_user,
+    all_social_accounts,
+    client_for,
+    connect,
+    finalize_link,
     mock_token_and_userinfo,
+    obtain_link_code,
     start_provider_auth,
 )
 from ..conftest import legacy_password_grant
-
-# S256 challenge for the code verifier "test".
-_CODE_CHALLENGE = "n4bQgYhMfWWaL-qgxVrQFaO_TxsrC4Is0V1sFbDwCgg"
-_CODE_VERIFIER = "test"
-
-
-def _client(auth: CrossAuth) -> TestClient:
-    app = FastAPI()
-    app.include_router(auth.router)
-    return TestClient(app, follow_redirects=False)
-
-
-def _all_social_accounts(accounts_storage: MemoryAccountsStorage) -> list[Any]:
-    return [
-        account
-        for user in accounts_storage.data.values()
-        for account in user.social_accounts
-    ]
-
-
-def _add_other_user(accounts_storage: MemoryAccountsStorage) -> User:
-    other = User(
-        id="other",
-        email="other@example.com",
-        email_verified=True,
-        hashed_password=None,
-        social_accounts=[],
-    )
-    accounts_storage.data["other"] = other
-    return other
 
 
 def _rewrite_provider_user_id_in_place(
@@ -149,7 +123,7 @@ def test_callback_cannot_sign_in_as_another_provider_identity(
     auth.before("social_account.update")(logins.append)
 
     mock_token_and_userinfo(email="attacker@example.com", provider_user_id="attacker")
-    with _client(auth) as client:
+    with client_for(auth) as client:
         _, state = start_provider_auth(client, "/fake/login")
         with _rejected(error, "cannot change the provider"):
             client.get("/fake/callback", params={"code": "code", "state": state})
@@ -157,7 +131,7 @@ def test_callback_cannot_sign_in_as_another_provider_identity(
     assert logins == []
     assert session_storage.records == {}
     assert list(accounts_storage.data) == ["test"]
-    assert [a.id for a in _all_social_accounts(accounts_storage)] == ["victim-account"]
+    assert [a.id for a in all_social_accounts(accounts_storage)] == ["victim-account"]
 
 
 @respx.mock
@@ -174,7 +148,7 @@ def test_callback_hooks_can_still_adjust_claim_data(
     auth.before("user.create")(lambda event: seen.append(event.user_info))
 
     mock_token_and_userinfo(email="alice@example.com", provider_user_id="alice-id")
-    with _client(auth) as client:
+    with client_for(auth) as client:
         _, state = start_provider_auth(client, "/fake/login")
         resp = client.get("/fake/callback", params={"code": "code", "state": state})
 
@@ -210,7 +184,7 @@ def test_raw_user_info_email_claims_cannot_steer_auto_link(
         )
 
     mock_token_and_userinfo(email="alice@example.com", provider_user_id="alice-id")
-    with _client(auth) as client:
+    with client_for(auth) as client:
         _, state = start_provider_auth(client, "/fake/login")
         with pytest.raises(ValueError, match="user_info id, email or email_verified"):
             client.get("/fake/callback", params={"code": "code", "state": state})
@@ -227,37 +201,6 @@ def _linking_auth(build_auth) -> CrossAuth:
     return build_auth(config={"account_linking": {"enabled": True}})
 
 
-def _start_link(client: TestClient) -> str:
-    resp = client.post(
-        "/fake/link",
-        headers={"Authorization": "Bearer test"},
-        json={
-            "redirect_uri": "http://client.example/cb",
-            "code_challenge": _CODE_CHALLENGE,
-            "code_challenge_method": "S256",
-            "client_id": "app-client",
-        },
-    )
-    assert resp.status_code == 200, resp.text
-    return parse_qs(urlparse(resp.json()["authorization_url"]).query)["state"][0]
-
-
-def _link_code(client: TestClient) -> str:
-    state = _start_link(client)
-    callback = client.get(
-        "/fake/callback", params={"code": "provider-code", "state": state}
-    )
-    return parse_qs(urlparse(callback.headers["location"]).query)["link_code"][0]
-
-
-def _finalize_link(client: TestClient, link_code: str):
-    return client.post(
-        "/fake/finalize-link",
-        headers={"Authorization": "Bearer test"},
-        json={"link_code": link_code, "code_verifier": _CODE_VERIFIER},
-    )
-
-
 def test_link_cannot_change_the_signed_in_user(
     build_auth, accounts_storage: MemoryAccountsStorage, secondary_storage
 ):
@@ -271,14 +214,14 @@ def test_link_cannot_change_the_signed_in_user(
         )
         event.user.id = "other"  # ty: ignore[invalid-assignment]
 
-    with _client(auth) as client:
+    with client_for(auth) as client:
         with pytest.raises(FrozenInstanceError):
             client.post(
                 "/fake/link",
                 headers={"Authorization": "Bearer test"},
                 json={
                     "redirect_uri": "http://client.example/cb",
-                    "code_challenge": _CODE_CHALLENGE,
+                    "code_challenge": LINK_CODE_CHALLENGE,
                     "code_challenge_method": "S256",
                     "client_id": "app-client",
                 },
@@ -299,13 +242,13 @@ def test_finalize_link_cannot_attach_another_provider_identity(
     auth.before("social_account.create")(creates.append)
 
     mock_token_and_userinfo(email="test@example.com", provider_user_id="linked-id")
-    with _client(auth) as client:
-        link_code = _link_code(client)
+    with client_for(auth) as client:
+        link_code = obtain_link_code(client)
         with _rejected(error, "cannot change the provider"):
-            _finalize_link(client, link_code)
+            finalize_link(client, link_code)
 
     assert creates == []
-    assert _all_social_accounts(accounts_storage) == []
+    assert all_social_accounts(accounts_storage) == []
 
 
 def _replace_user(
@@ -340,18 +283,18 @@ def test_finalize_link_cannot_attach_to_another_user(
     build_auth, accounts_storage: MemoryAccountsStorage, rewrite, error
 ):
     test_user = accounts_storage.data["test"]
-    other = _add_other_user(accounts_storage)
+    other = add_other_user(accounts_storage)
     auth = _linking_auth(build_auth)
     auth.before("oauth.finalize_link")(lambda event: rewrite(event, other))
 
     mock_token_and_userinfo(email="test@example.com", provider_user_id="linked-id")
-    with _client(auth) as client:
-        link_code = _link_code(client)
+    with client_for(auth) as client:
+        link_code = obtain_link_code(client)
         with _rejected(error, "cannot change the user"):
-            _finalize_link(client, link_code)
+            finalize_link(client, link_code)
 
     assert test_user.id == "test"
-    assert _all_social_accounts(accounts_storage) == []
+    assert all_social_accounts(accounts_storage) == []
 
 
 @respx.mock
@@ -374,8 +317,8 @@ def test_finalize_link_hooks_can_still_adjust_policy_and_claim_data(
     auth.before("social_account.create")(lambda event: seen.append(event.user_info))
 
     mock_token_and_userinfo(email="test@example.com", provider_user_id="linked-id")
-    with _client(auth) as client:
-        resp = _finalize_link(client, _link_code(client))
+    with client_for(auth) as client:
+        resp = finalize_link(client, obtain_link_code(client))
 
     assert resp.status_code == 200
     assert seen[0]["name"] == "Linked"
@@ -385,20 +328,6 @@ def test_finalize_link_hooks_can_still_adjust_policy_and_claim_data(
 
 
 # --- social_account.create and social_account.update ----------------------
-
-
-def _connect(client: TestClient):
-    resp = client.get(
-        "/fake/connect",
-        params={"next": "/profile"},
-        headers={"Authorization": "Bearer test"},
-    )
-    state = parse_qs(urlparse(resp.headers["location"]).query)["state"][0]
-    return client.get(
-        "/fake/callback",
-        params={"code": "provider-code", "state": state},
-        headers={"Authorization": "Bearer test"},
-    )
 
 
 @pytest.mark.parametrize(
@@ -415,15 +344,15 @@ def _connect(client: TestClient):
 def test_social_account_create_cannot_change_owner_or_identity(
     auth: CrossAuth, accounts_storage: MemoryAccountsStorage, changes
 ):
-    _add_other_user(accounts_storage)
+    add_other_user(accounts_storage)
     auth.before("social_account.create")(lambda event: replace(event, **changes))
 
     mock_token_and_userinfo(email="test@example.com", provider_user_id="connect-id")
-    with _client(auth) as client:
+    with client_for(auth) as client:
         with pytest.raises(ValueError, match="social_account.create before hooks"):
-            _connect(client)
+            connect(client)
 
-    assert _all_social_accounts(accounts_storage) == []
+    assert all_social_accounts(accounts_storage) == []
 
 
 @respx.mock
@@ -441,8 +370,8 @@ def test_social_account_create_hooks_can_still_adjust_tokens_and_extra_fields(
         )
 
     mock_token_and_userinfo(email="test@example.com", provider_user_id="connect-id")
-    with _client(auth) as client:
-        assert _connect(client).status_code == 302
+    with client_for(auth) as client:
+        assert connect(client).status_code == 302
 
     [account] = accounts_storage.data["test"].social_accounts
     assert account.access_token == "encrypted:provider-access-token"
@@ -501,10 +430,10 @@ def test_social_account_update_cannot_change_target_owner_or_identity(
     rewrite,
     error: type[Exception],
 ):
-    _add_other_user(accounts_storage)
+    add_other_user(accounts_storage)
     mock_token_and_userinfo(email="test@example.com", provider_user_id="connect-id")
-    with _client(auth) as client:
-        assert _connect(client).status_code == 302
+    with client_for(auth) as client:
+        assert connect(client).status_code == 302
 
         updates: list[object] = []
         monkeypatch.setattr(
@@ -516,7 +445,7 @@ def test_social_account_update_cannot_change_target_owner_or_identity(
         original = (account.id, account.user_id, account.is_login_method)
         auth.before("social_account.update")(rewrite)
         with _rejected(error, "social_account.update before hooks"):
-            _connect(client)
+            connect(client)
 
     assert updates == []
     assert (account.id, account.user_id, account.is_login_method) == original
@@ -527,8 +456,8 @@ def test_social_account_update_hooks_can_still_adjust_tokens(
     auth: CrossAuth, accounts_storage: MemoryAccountsStorage
 ):
     mock_token_and_userinfo(email="test@example.com", provider_user_id="connect-id")
-    with _client(auth) as client:
-        assert _connect(client).status_code == 302
+    with client_for(auth) as client:
+        assert connect(client).status_code == 302
 
         @auth.before("social_account.update")
         def rotate_token(
@@ -536,7 +465,7 @@ def test_social_account_update_hooks_can_still_adjust_tokens(
         ) -> BeforeSocialAccountUpdateEvent:
             return replace(event, access_token="rotated")
 
-        assert _connect(client).status_code == 302
+        assert connect(client).status_code == 302
 
     [account] = accounts_storage.data["test"].social_accounts
     assert account.access_token == "rotated"
@@ -552,7 +481,7 @@ def test_password_grant_cannot_change_the_user(
 ):
     auth = build_auth(oauth_server=LEGACY_APP_OAUTH_SERVER)
     test_user = accounts_storage.data["test"]
-    other = _add_other_user(accounts_storage)
+    other = add_other_user(accounts_storage)
     logins: list[object] = []
     auth.before("login")(logins.append)
 
@@ -561,7 +490,7 @@ def test_password_grant_cannot_change_the_user(
         assert event.user == UserSnapshot.of(test_user)
         event.user.id = other.id  # ty: ignore[invalid-assignment]
 
-    with _client(auth) as client:
+    with client_for(auth) as client:
         with pytest.raises(FrozenInstanceError):
             with legacy_password_grant():
                 client.post(
@@ -712,7 +641,7 @@ def test_callback_cannot_change_verified_email_claims(
     mock_token_and_userinfo(
         email=email, email_verified=email_verified, provider_user_id="attacker-id"
     )
-    with _client(auth) as client:
+    with client_for(auth) as client:
         _, state = start_provider_auth(client, "/fake/login")
         with _rejected(error, "email or email_verified"):
             client.get("/fake/callback", params={"code": "code", "state": state})
@@ -720,7 +649,7 @@ def test_callback_cannot_change_verified_email_claims(
     assert effects == []
     assert session_storage.records == {}
     assert list(accounts_storage.data) == ["test"]
-    assert _all_social_accounts(accounts_storage) == []
+    assert all_social_accounts(accounts_storage) == []
 
 
 @_CLAIM_REWRITE_MODES
@@ -774,13 +703,13 @@ def test_finalize_link_cannot_change_verified_email_claims(
     mock_token_and_userinfo(
         email=email, email_verified=email_verified, provider_user_id="linked-id"
     )
-    with _client(auth) as client:
-        link_code = _link_code(client)
+    with client_for(auth) as client:
+        link_code = obtain_link_code(client)
         with _rejected(error, "email or email_verified"):
-            _finalize_link(client, link_code)
+            finalize_link(client, link_code)
 
     assert effects == []
-    assert _all_social_accounts(accounts_storage) == []
+    assert all_social_accounts(accounts_storage) == []
 
 
 class _UserClaimChanges(TypedDict, total=False):
@@ -816,7 +745,7 @@ def test_user_create_cannot_change_email_claims(
     mock_token_and_userinfo(
         email="New@Example.com", email_verified=email_verified, provider_user_id="new"
     )
-    with _client(auth) as client:
+    with client_for(auth) as client:
         _, state = start_provider_auth(client, "/fake/login")
         with pytest.raises(ValueError, match="user.create before hooks cannot"):
             client.get("/fake/callback", params={"code": "code", "state": state})
@@ -858,11 +787,11 @@ def test_social_account_create_cannot_change_provider_email_claims(
         email_verified=email_verified,
         provider_user_id="connect-id",
     )
-    with _client(auth) as client:
+    with client_for(auth) as client:
         with pytest.raises(ValueError, match="social_account.create before hooks"):
-            _connect(client)
+            connect(client)
 
-    assert _all_social_accounts(accounts_storage) == []
+    assert all_social_accounts(accounts_storage) == []
 
 
 @respx.mock
@@ -876,7 +805,7 @@ def test_signup_rolls_back_when_social_account_create_changes_provider_email(
     )
 
     mock_token_and_userinfo(email="new@example.com", provider_user_id="new")
-    with _client(auth) as client:
+    with client_for(auth) as client:
         _, state = start_provider_auth(client, "/fake/login")
         with pytest.raises(ValueError, match="social_account.create before hooks"):
             client.get("/fake/callback", params={"code": "code", "state": state})
@@ -899,8 +828,8 @@ def test_social_account_update_cannot_change_provider_email_claims(
         email_verified=email_verified,
         provider_user_id="connect-id",
     )
-    with _client(auth) as client:
-        assert _connect(client).status_code == 302
+    with client_for(auth) as client:
+        assert connect(client).status_code == 302
 
         updates: list[object] = []
         monkeypatch.setattr(
@@ -910,7 +839,7 @@ def test_social_account_update_cannot_change_provider_email_claims(
         )
         auth.before("social_account.update")(lambda event: replace(event, **changes))
         with pytest.raises(ValueError, match="social_account.update before hooks"):
-            _connect(client)
+            connect(client)
 
     assert updates == []
 
@@ -928,14 +857,14 @@ def test_provider_verified_email_change_refreshes_social_account(
     mock_token_and_userinfo(
         email="old@example.com", email_verified=False, provider_user_id="connect-id"
     )
-    with _client(auth) as client:
-        assert _connect(client).status_code == 302
+    with client_for(auth) as client:
+        assert connect(client).status_code == 302
         mock_token_and_userinfo(
             email="renamed@example.com",
             email_verified=True,
             provider_user_id="connect-id",
         )
-        assert _connect(client).status_code == 302
+        assert connect(client).status_code == 302
 
     assert seen == [("renamed@example.com", True)]
     [account] = accounts_storage.data["test"].social_accounts
@@ -998,7 +927,7 @@ def test_read_only_email_policies_and_extra_fields_keep_working(
         _, state = start_provider_auth(client, "/fake/login")
         return client.get("/fake/callback", params={"code": "code", "state": state})
 
-    with _client(auth) as client:
+    with client_for(auth) as client:
         assert sign_in(" Alice@Example.com", "alice-id").status_code == 302
         assert accounts_storage.last_user_extra_fields == {"full_name": "alice"}
         assert sign_in(" Alice@Example.com", "alice-id").status_code == 302

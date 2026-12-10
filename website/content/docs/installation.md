@@ -47,6 +47,6 @@ Google, Django-owned sessions, account linking and signals.
 ## Requirements
 
 - Python 3.11 or higher
-- A web framework (FastAPI, Django, Flask, etc.)
+- FastAPI or Django
 - A database for user storage (a built-in adapter, or any ORM or driver that
   implements the storage protocols)

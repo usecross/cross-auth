@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Literal, TypeAlias, get_args
 
 HookEventName: TypeAlias = Literal[
@@ -21,6 +20,11 @@ HookEventName: TypeAlias = Literal[
     "device.approve",
     "token.password",
     "token.authorization_code",
+    "mfa.challenge",
+    "mfa.verify",
+    "mfa.factor.create",
+    "mfa.factor.delete",
+    "mfa.recovery_codes.regenerate",
     "token.device_code",
 ]
 
@@ -40,6 +44,3 @@ _RETURNABLE_BEFORE_EVENT_NAMES: frozenset[str] = frozenset(
         "device.code",
     }
 )
-
-_BeforeRuntimeHandler: TypeAlias = Callable[[object], object | None]
-_AfterRuntimeHandler: TypeAlias = Callable[[object], None]

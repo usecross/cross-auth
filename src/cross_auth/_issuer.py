@@ -19,11 +19,12 @@ from ._authorization_code import (
     AuthorizationCodeGrantData,
 )
 from ._context import Context
+from ._mfa import SecondFactorRequired
 from ._device import DEVICE_CODE_GRANT_TYPE, redeem_device_code
 from ._password import _verify_and_upgrade
 from ._route import Route
 from ._tokens import IssuedToken, TokenIssueRequest
-from .exceptions import CrossAuthException
+from .exceptions import CrossAuthException, MFARequired
 from .hooks import (
     AfterTokenAuthorizationCodeEvent,
     AfterTokenDeviceCodeEvent,
@@ -87,6 +88,35 @@ TokenRequest = Annotated[
 ]
 TokenRequestAdapter: TypeAdapter[TokenRequest] = TypeAdapter(TokenRequest)
 
+# Finishes a password grant that answered mfa_required, with its mfa_token
+# and an otp or recovery_code.
+MFA_GRANT_TYPE = "urn:cross-auth:grant-type:mfa"
+
+
+# Documents the MFA grant in the schema; /token reads it from the form itself.
+class MFAGrantRequest(BaseModel):
+    """Finishes a password grant that answered 403 mfa_required."""
+
+    grant_type: Literal["urn:cross-auth:grant-type:mfa"] = Field(
+        description="The Cross Auth MFA grant type"
+    )
+    client_id: str = Field(description="The client of the password grant")
+    mfa_token: str = Field(description="The mfa_token the password grant returned")
+    otp: str | None = Field(
+        None, description="A code from the authenticator app; or recovery_code"
+    )
+    recovery_code: str | None = Field(
+        None, description="A recovery code; or otp", repr=False
+    )
+
+
+class MFARequiredResponse(BaseModel):
+    error: Literal["mfa_required"]
+    error_description: str | None = None
+    mfa_token: str = Field(description="Send it back with the MFA grant", repr=False)
+    methods: list[str] = Field(description="Proofs the MFA grant accepts")
+
+
 PASSWORD_GRANT_DEPRECATION = (
     "The OAuth password grant is deprecated (RFC 9700 section 2.4) and will be "
     "removed in Cross Auth 1.0. Use the authorization code grant with PKCE for "
@@ -146,15 +176,11 @@ class Issuer:
         self,
         error: TokenErrorType,
         error_description: str | None = None,
-        error_uri: str | None = None,
     ) -> Response:
         body = TokenErrorResponse(error=error)
 
         if error_description:
             body.error_description = error_description
-
-        if error_uri:
-            body.error_uri = error_uri
 
         return Response(
             status_code=400,
@@ -163,27 +189,22 @@ class Issuer:
         )
 
     def _format_validation_error(self, e: ValidationError) -> Response:
-        errors = e.errors()
+        first_error = e.errors()[0]
+        kind = first_error["type"]
 
         error_type: TokenErrorType = "invalid_request"
 
-        if not errors:
-            return self._error_response(error_type, "Validation error")
-
-        first_error = errors[0]
-        field = first_error["loc"][-1] if first_error["loc"] else None
-
-        match {"field": field, "type": first_error["type"]}:
-            case {"type": "union_tag_not_found"}:
-                message = "grant_type is required"
-            case {"type": "union_tag_invalid"}:
-                value = first_error["input"]["grant_type"]
-                message = f"Grant type '{value}' is not supported"
-                error_type = "unsupported_grant_type"
-            case {"type": "missing", "field": field}:
-                message = f"{field} is required"
-            case _:
-                message = f"Validation error: {first_error['type']}"
+        if kind == "union_tag_not_found":
+            message = "grant_type is required"
+        elif kind == "union_tag_invalid":
+            value = first_error["input"]["grant_type"]
+            message = f"Grant type '{value}' is not supported"
+            error_type = "unsupported_grant_type"
+        elif kind == "missing":
+            field = first_error["loc"][-1] if first_error["loc"] else None
+            message = f"{field} is required"
+        else:
+            message = f"Validation error: {kind}"
 
         return self._error_response(error_type, message)
 
@@ -193,6 +214,9 @@ class Issuer:
         context: Context,
     ) -> Response:
         input_data = dict(request.post_data)
+
+        if input_data.get("grant_type") == MFA_GRANT_TYPE:
+            return self._mfa_grant(input_data, context, request)
 
         if input_data.get("grant_type") == "password":
             # Refused before validation, so no legacy field is required and no
@@ -222,10 +246,9 @@ class Issuer:
 
         if isinstance(token_request, AuthorizationCodeGrantRequest):
             return self._authorization_code_grant(token_request, context, request)
-        elif isinstance(token_request, PasswordGrantRequest):
-            return self._password_grant(token_request, context, request)
-        elif isinstance(token_request, DeviceCodeGrantRequest):
+        if isinstance(token_request, DeviceCodeGrantRequest):
             return self._device_code_grant(token_request, context, request)
+        return self._password_grant(token_request, context, request)
 
     def _authorization_code_grant(
         self,
@@ -312,6 +335,7 @@ class Issuer:
                     scope=request.scope,
                     http_request=http_request,
                     login_method=authorization_data.login_method,
+                    mfa_method=authorization_data.mfa_method,
                 )
             )
         except CrossAuthException as e:
@@ -372,21 +396,103 @@ class Issuer:
                     login_method="password",
                 )
             )
+        except (SecondFactorRequired, MFARequired) as required:
+            # An MFARequired is the token_issuer's or a hook's. One from a
+            # sign-in through CrossAuth carries a challenge this grant cannot
+            # finish.
+            assert context.mfa is not None
+            if required.enrollment_required:
+                # This grant has no page to set up an authenticator on.
+                return self._error_response(
+                    "mfa_enrollment_required",
+                    "Two-factor authentication is required for this account; "
+                    "sign in from a browser to set it up",
+                )
+            started = context.mfa.start_challenge(
+                required,
+                kind="token",
+                data={
+                    "client_id": request.client_id,
+                    "scope": request.scope,
+                    "username": request.username,
+                },
+            )
+            return Response(
+                status_code=403,
+                body=MFARequiredResponse(
+                    error="mfa_required",
+                    error_description=required.error_description,
+                    mfa_token=started.challenge,
+                    methods=started.methods,
+                ).model_dump_json(),
+                headers={
+                    "Content-Type": "application/json",
+                    "Cache-Control": "no-store",
+                    "Pragma": "no-cache",
+                },
+            )
         except CrossAuthException as e:
             return self._error_response(e.error, e.error_description)
 
         token_data = _bearer_token(issued)
 
         after_event = AfterTokenPasswordEvent(
-            request=request,
             client_id=request.client_id,
             username=request.username,
             user=user,
+            scope=request.scope,
             token_response=token_data,
         )
         issued.on_commit(lambda: context.hooks.run_after("token.password", after_event))
 
         return _token_success(token_data)
+
+    def _mfa_grant(
+        self, data: dict[str, Any], context: Context, http_request: HTTPRequest
+    ) -> Response:
+        from ._mfa_flow import finish_challenge
+
+        mfa_token = data.get("mfa_token")
+        if context.mfa is None or not isinstance(mfa_token, str) or not mfa_token:
+            return self._error_response("invalid_grant", "mfa_token is required")
+        challenge = context.mfa.load_challenge(mfa_token)
+        if challenge is None or challenge.kind != "token":
+            return self._error_response("invalid_grant", "Unknown or expired mfa_token")
+        # A password grant's continuation: refused once the grant is turned off.
+        oauth_server = context.oauth_server
+        if oauth_server is None or not oauth_server.password_grant:
+            return self._error_response(
+                "unsupported_grant_type", "Grant type 'password' is not supported"
+            )
+        if challenge.data.get("client_id") != data.get("client_id"):
+            return self._error_response("invalid_grant", "Client ID does not match")
+        otp = data.get("otp") or None
+        recovery_code = data.get("recovery_code") or None
+        try:
+            finished = finish_challenge(
+                http_request,
+                context,
+                mfa_token,
+                kinds=("token",),
+                code=otp if isinstance(otp, str) else None,
+                recovery_code=recovery_code if isinstance(recovery_code, str) else None,
+            )
+        except CrossAuthException as e:
+            if e.status_code == 429:
+                return Response(
+                    status_code=429,
+                    body=TokenErrorResponse(
+                        error=e.error, error_description=e.error_description
+                    ).model_dump_json(exclude_none=True),
+                    headers={"Content-Type": "application/json"},
+                )
+            # OAuth's name for a grant that failed or is gone: a wrong code,
+            # or an mfa_token that ended while its code was checked.
+            gone = e.error in ("invalid_code", "invalid_challenge")
+            return self._error_response(
+                "invalid_grant" if gone else e.error, e.error_description
+            )
+        return finished.response
 
     def _device_code_grant(
         self,
@@ -455,10 +561,32 @@ class Issuer:
         grant_schemas: dict[str, dict[str, Any]] = {
             "AuthorizationCodeGrantRequest": code_grant
         }
+        # The password grant, and with it the MFA grant that finishes it.
+        challenge_responses: dict[str, Any] = {}
         if password_grant:
             grant_schemas["PasswordGrantRequest"] = (
                 PasswordGrantRequest.model_json_schema()
             )
+            grant_schemas["MFAGrantRequest"] = MFAGrantRequest.model_json_schema()
+            challenge_responses = {
+                "403": {
+                    "description": "The user needs a second factor: send the "
+                    "MFA grant with mfa_token",
+                    "content": {
+                        "application/json": {
+                            "schema": MFARequiredResponse.model_json_schema()
+                        }
+                    },
+                },
+                "429": {
+                    "description": "Too many wrong codes; try again later",
+                    "content": {
+                        "application/json": {
+                            "schema": TokenErrorResponse.model_json_schema()
+                        }
+                    },
+                },
+            }
         if device_grant:
             grant_schemas["DeviceCodeGrantRequest"] = (
                 DeviceCodeGrantRequest.model_json_schema()
@@ -507,6 +635,7 @@ class Issuer:
                                 }
                             },
                         },
+                        **challenge_responses,
                     },
                 },
                 # Published for applications that merge them into their schema.

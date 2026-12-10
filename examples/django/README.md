@@ -42,6 +42,30 @@ guide, which give your Google user a password with
 outside `ALLOWED_EMAIL_DOMAIN`, before anything is written, when you set that
 variable in `.env`. Unset, everyone may sign in.
 
+Two-factor authentication is on: after signing in, open **Two-factor
+authentication** on the profile page to set up an authenticator app (the page
+shows a QR code), get recovery codes, regenerate them, or remove the
+authenticator. Every later sign-in, with Google or a password, then asks for a
+code at `/auth/mfa/verify`. The settings views in `core/views.py` are built on
+the functions in `cross_auth.django.mfa` and render the two-factor pages shared
+with the FastAPI example (`../frontend/src/pages/two-factor`). The code step at
+sign-in is the shared Verify page too: `CROSS_AUTH["MFA"]["verify_url"]` sends
+sign-ins there, `core.views.two_factor_verify` reads the methods with
+`get_pending_mfa`, and its forms post to Cross Auth's verify view. Turning on
+2FA needs a Google account connected with the user's email address, which counts
+as a verified email.
+
+To require two-factor authentication of everyone, set `REQUIRE_2FA=1` (in
+`.env`, or before `runserver`). It sets `CROSS_AUTH["MFA"]["requires_mfa"]` to
+`core.two_factor.require_two_factor`, which returns `True` for every sign-in. A
+user without an authenticator is not refused: their sign-in waits on the verify
+page, which shows the QR code and key (`core.views.two_factor_verify`), takes
+the first code and shows the recovery codes (`core.views.two_factor_setup`), and
+then signs them in. The rule about a verified email still applies, so a user
+with only a password, such as one made with `createsuperuser`, is told to
+connect Google and cannot sign in while the variable is set. Unset, nothing
+changes: only users who turned 2FA on are asked for a code.
+
 The project uses SQLite (`db.sqlite3`, ignored by Git) and Django's development
 settings. See the guide's production checklist before deploying anything based
 on it.

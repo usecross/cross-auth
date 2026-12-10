@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from contextvars import ContextVar
 from functools import wraps
 from typing import Concatenate, Literal, ParamSpec, Protocol
 
@@ -42,6 +43,7 @@ from django.db import connections, router, transaction
 from django.dispatch import Signal
 from django.http import Http404, HttpRequest, HttpResponse, HttpResponseNotAllowed
 from django.shortcuts import render, resolve_url
+from django.urls import reverse
 from django.utils.cache import add_never_cache_headers
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.csrf import csrf_exempt
@@ -59,12 +61,18 @@ from cross_auth._config import Config
 from cross_auth._context import Context
 from cross_auth._issuer import Issuer
 from cross_auth._login import require_immediate_commit, run_login
+from cross_auth._mfa import MFA, RequiresMFA
 from cross_auth._oauth_server import OAuthServer
+from cross_auth._session import sign_in_refused
 from cross_auth._storage import CommitCallback, SocialAccount, User
 from cross_auth.exceptions import CrossAuthException
 from cross_auth.hooks import (
     AfterLoginEvent,
     AfterLogoutEvent,
+    AfterMFAFactorCreateEvent,
+    AfterMFAFactorDeleteEvent,
+    AfterMFARecoveryCodesRegenerateEvent,
+    AfterMFAVerifyEvent,
     AfterOAuthAuthorizeEvent,
     AfterOAuthDisconnectEvent,
     AfterSocialAccountCreateEvent,
@@ -84,10 +92,11 @@ from cross_auth.utils._response import Response as FlowResponse
 
 from . import models, signals
 from .backends import BACKEND, CrossAuthBackend
-from .conf import get_settings
-from .sessions import LOGIN_METHOD_SESSION_KEY, SessionStore
+from .conf import CrossAuthSettings, MFASettings, get_settings
+from .sessions import LOGIN_METHOD_SESSION_KEY, MFA_METHOD_SESSION_KEY, SessionStore
 from .storage import (
     DjangoAccountsStorage,
+    DjangoMFAStorage,
     DjangoSecondaryStorage,
     DjangoSessionRecord,
     DjangoSessionStorage,
@@ -100,6 +109,10 @@ _SAMESITE: dict[str, Literal["Lax", "Strict", "None"]] = {
     "strict": "Strict",
     "none": "None",
 }
+
+# Set while Cross Auth logs in a user whose sign-in already passed its 2FA
+# check, so the user_logged_in guard (cross_auth.django.mfa) lets it through.
+mfa_checked: ContextVar[bool] = ContextVar("cross_auth_mfa_checked", default=False)
 
 _P = ParamSpec("_P")
 _View = Callable[Concatenate[HttpRequest, _P], HttpResponse]
@@ -311,20 +324,6 @@ class _Signals:
             state=state,
         )
 
-    def login_hooks(self, user: DjangoUser) -> HookRegistry:
-        """Return hooks that send the login signals around logging in ``user``."""
-
-        def before(event: BeforeLoginEvent) -> None:
-            self.send(signals.before_login, user_id=event.user_id, email=user.email)
-
-        def after(event: AfterLoginEvent) -> None:
-            self.send(signals.after_login, user=user.native)
-
-        hooks = HookRegistry()
-        hooks.register_before("login", before)
-        hooks.register_after("login", after)
-        return hooks
-
 
 class _TokenSignals:
     """Sends the login signals around the bearer token the token view issues.
@@ -343,9 +342,7 @@ class _TokenSignals:
     def _before_login(self, event: BeforeLoginEvent) -> None:
         user = DjangoAccountsStorage().find_user_by_id(event.user_id)
         if user is None:
-            raise CrossAuthException(
-                "access_denied", "Sign-in is not allowed", status_code=403
-            )
+            raise sign_in_refused()
         self.user = user
         try:
             signals.before_login.send(
@@ -416,12 +413,49 @@ class _LogoutSignals:
         )
 
 
-class DjangoLogin:
-    """Completes a verified provider sign-in with ``django.contrib.auth``."""
+def _login_hooks(request: HttpRequest, user: DjangoUser) -> HookRegistry:
+    """Return hooks that send the login signals around logging in ``user``.
 
-    def __init__(self, request: HttpRequest, bridge: _Signals) -> None:
+    The signals' ``provider`` is the sign-in's login method, which is the
+    provider's id: the callback refuses a sign-in another provider started.
+    """
+    sender = get_user_model()
+
+    def before(event: BeforeLoginEvent) -> None:
+        signals.before_login.send(
+            sender=sender,
+            request=request,
+            provider=event.login_method,
+            user_id=event.user_id,
+            email=user.email,
+        )
+
+    def after(event: AfterLoginEvent) -> None:
+        signals.after_login.send(
+            sender=sender,
+            request=request,
+            provider=event.login_method,
+            user=user.native,
+        )
+
+    hooks = HookRegistry()
+    hooks.register_before("login", before)
+    hooks.register_after("login", after)
+    return hooks
+
+
+class DjangoLogin:
+    """Completes a verified provider sign-in with ``django.contrib.auth``.
+
+    With 2FA on (``mfa``), a user who needs a second factor is not logged in:
+    ``run_login`` raises ``SecondFactorRequired`` and the callback sends the
+    browser to the verify view, which logs in with ``mfa_method`` once the
+    code checks out.
+    """
+
+    def __init__(self, request: HttpRequest, *, mfa: MFA | None = None) -> None:
         self.request = request
-        self.bridge = bridge
+        self.mfa = mfa
         session = request.session
         if not isinstance(session, DatabaseSessionStore):
             raise ImproperlyConfigured(
@@ -439,15 +473,18 @@ class DjangoLogin:
         transaction.on_commit(callback, using=self.alias, robust=False)
 
     def login(
-        self, user: User, *, response: CrossWebResponse, login_method: str
+        self,
+        user: User,
+        *,
+        response: CrossWebResponse,
+        login_method: str,
+        mfa_method: str | None = None,
     ) -> CrossWebResponse:
         if not isinstance(user, DjangoUser):
             raise TypeError("DjangoLogin needs users from DjangoAccountsStorage")
         native = user.native
         if not CrossAuthBackend().user_can_authenticate(native):
-            raise CrossAuthException(
-                "access_denied", "This account is inactive.", status_code=403
-            )
+            raise CrossAuthException("access_denied", _INACTIVE, status_code=403)
         require_immediate_commit(
             self.on_commit,
             "Cross Auth's Django login must not run inside transaction.atomic",
@@ -455,10 +492,17 @@ class DjangoLogin:
 
         def issue(event: BeforeLoginEvent) -> tuple[CrossWebResponse, None]:
             assert event.response is not None
-            django_login(self.request, native, backend=BACKEND)
+            # run_login has just made the 2FA decision for this sign-in.
+            checked = mfa_checked.set(True)
+            try:
+                django_login(self.request, native, backend=BACKEND)
+            finally:
+                mfa_checked.reset(checked)
             # cross_auth.django.sessions records it as the session's login
             # method while the session stays logged in with BACKEND.
             self.session[LOGIN_METHOD_SESSION_KEY] = event.login_method
+            if event.mfa_method is not None:
+                self.session[MFA_METHOD_SESSION_KEY] = event.mfa_method
             # Persist the rotated session now, so after_login receivers see a
             # login that is stored rather than one waiting for SessionMiddleware.
             self.session.save()
@@ -472,13 +516,15 @@ class DjangoLogin:
                 metadata=None,
                 response=response,
                 login_method=login_method,
+                mfa_method=mfa_method,
             ),
-            hooks=self.bridge.login_hooks(user),
+            hooks=_login_hooks(self.request, user),
             issue=issue,
             on_commit=self.on_commit,
             # Django's own rule, the backend's user_can_authenticate, is
             # checked above, and by the context before the callback gets here.
             check_user=None,
+            mfa=self.mfa,
         )
         return issued
 
@@ -533,7 +579,110 @@ def _may_sign_in(user: User) -> bool | CrossAuthException:
     return True
 
 
-def _context(request: HttpRequest, bridge: _Bridge) -> Context:
+def mfa_verify_url(conf: CrossAuthSettings) -> str:
+    """Where sign-ins that wait for a code go: the app's page or the library's."""
+    assert conf.mfa is not None
+    if conf.mfa.verify_url is not None:
+        return resolve_url(conf.mfa.verify_url)
+    return reverse("cross_auth:mfa_verify")
+
+
+def mfa_secret_keys() -> list[str]:
+    """The keys that encrypt TOTP secrets: derived from ``SECRET_KEY`` and
+    ``SECRET_KEY_FALLBACKS``, so rotating those rotates them.
+
+    A secret under a fallback key moves to ``SECRET_KEY`` when its
+    authenticator is next used. One still under a key that is removed stops
+    working, so a fallback has to stay longer than Django's sessions need it.
+    """
+    keys = [settings.SECRET_KEY, *settings.SECRET_KEY_FALLBACKS]
+    return [f"cross_auth.django.mfa:{key}" for key in keys]
+
+
+def _has_password(user: User) -> bool:
+    return _native(user).has_usable_password()
+
+
+def _check_password(user: User, password: str) -> bool:
+    return _native(user).check_password(password)
+
+
+def _email_verified(user: User) -> bool:
+    """Django has no verified-email flag: a connected identity whose provider
+    verified the user's own email address counts."""
+    native = _native(user)
+    if not user.email:
+        return False
+    # Where the sign-in wrote it: a replica may not have it yet.
+    accounts = models.SocialAccount.objects.using(
+        router.db_for_write(models.SocialAccount)
+    )
+    return accounts.filter(
+        user=native, provider_email_verified=True, provider_email__iexact=user.email
+    ).exists()
+
+
+def _mfa_signal_hooks(hooks: HookRegistry, request: HttpRequest) -> None:
+    """Send the 2FA signals from core's ``mfa.*`` hooks."""
+    sender = get_user_model()
+
+    def verified(event: AfterMFAVerifyEvent) -> None:
+        if not event.success:
+            signals.mfa_verification_failed.send(
+                sender=sender,
+                request=request,
+                user_id=event.user_id,
+                purpose=event.purpose,
+                method=event.method,
+                reason=event.reason,
+            )
+        elif event.method == "recovery_code":
+            signals.recovery_code_used.send(
+                sender=sender,
+                request=request,
+                user_id=event.user_id,
+                remaining=event.recovery_codes_remaining,
+            )
+
+    def factor_added(event: AfterMFAFactorCreateEvent) -> None:
+        signals.mfa_factor_added.send(
+            sender=sender,
+            request=request,
+            factor=event.factor,
+            enabled_mfa=event.enabled_mfa,
+        )
+
+    def factor_removed(event: AfterMFAFactorDeleteEvent) -> None:
+        signals.mfa_factor_removed.send(
+            sender=sender,
+            request=request,
+            user_id=event.user_id,
+            factor_id=str(event.factor_id),
+            type=event.type,
+            mfa_enabled=event.mfa_enabled,
+        )
+
+    def regenerated(event: AfterMFARecoveryCodesRegenerateEvent) -> None:
+        signals.recovery_codes_regenerated.send(
+            sender=sender, request=request, user_id=event.user_id, count=event.count
+        )
+
+    hooks.register_after("mfa.verify", verified)
+    hooks.register_after("mfa.factor.create", factor_added)
+    hooks.register_after("mfa.factor.delete", factor_removed)
+    hooks.register_after("mfa.recovery_codes.regenerate", regenerated)
+
+
+def _requires_mfa(conf: MFASettings) -> RequiresMFA | None:
+    rule = conf.requires_mfa
+    if rule is None:
+        return None
+    return lambda user, login_method: bool(rule(_native(user), login_method))
+
+
+def _context(
+    request: HttpRequest, bridge: _Bridge, *, check_atomic: bool = True
+) -> Context:
     """Build the core context, whose hooks send ``bridge``'s signals."""
     conf = get_settings()
     accounts = DjangoAccountsStorage()
@@ -550,11 +699,25 @@ def _context(request: HttpRequest, bridge: _Bridge) -> Context:
         aliases.add(sessions.alias)
         config["session"] = _session_config(conf)
         oauth_server = OAuthServer(get_client=conf.oauth_server.get_client)
-    for alias in aliases:
-        if connections[alias].in_atomic_block:
-            raise ImproperlyConfigured(
-                "Cross Auth's Django views must not run inside transaction.atomic"
-            )
+    mfa_storage = None
+    if conf.mfa is not None:
+        mfa_storage = DjangoMFAStorage()
+        aliases.add(mfa_storage.alias)
+        config["mfa"] = {
+            **conf.mfa.config,
+            "requires_mfa": _requires_mfa(conf.mfa),
+            "verify_url": mfa_verify_url(conf),
+            **(
+                {} if conf.mfa.custom_encryption else {"secret_keys": mfa_secret_keys()}
+            ),
+        }
+        _mfa_signal_hooks(bridge.hooks, request)
+    if check_atomic:
+        for alias in aliases:
+            if connections[alias].in_atomic_block:
+                raise ImproperlyConfigured(
+                    "Cross Auth's Django views must not run inside transaction.atomic"
+                )
     return Context(
         secondary_storage=secondary,
         accounts_storage=accounts,
@@ -566,6 +729,11 @@ def _context(request: HttpRequest, bridge: _Bridge) -> Context:
         hooks=bridge.hooks,
         oauth_server=oauth_server,
         user_can_authenticate=_may_sign_in,
+        mfa_storage=mfa_storage,
+        provider_ids=frozenset(conf.providers),
+        mfa_password_verifier=_check_password,
+        mfa_has_password=_has_password,
+        mfa_email_verified=_email_verified,
     )
 
 
@@ -574,7 +742,15 @@ def _require_oauth_server() -> None:
         raise Http404("The OAuth server is not enabled")
 
 
-class _ClientRequestAdapter(DjangoHTTPRequestAdapter):
+class _FormRequestAdapter(DjangoHTTPRequestAdapter):
+    """A request whose form core reads as a plain dict."""
+
+    @property
+    def post_data(self) -> dict[str, str]:
+        return self.request.POST.dict()
+
+
+class _ClientRequestAdapter(_FormRequestAdapter):
     """The request of an OAuth client's own code, not of a browser page.
 
     Its form is a plain dict, as core's token endpoint reads it. It has no
@@ -582,10 +758,6 @@ class _ClientRequestAdapter(DjangoHTTPRequestAdapter):
     ``Authorization`` header, so a browser's cookies must change nothing on
     views that skip CSRF checks.
     """
-
-    @property
-    def post_data(self) -> dict[str, str]:
-        return self.request.POST.dict()
 
     @property
     def cookies(self) -> dict[str, str]:
@@ -736,11 +908,12 @@ def callback(request: HttpRequest, provider: str) -> HttpResponse:
     oauth_provider = _provider(provider)
     bridge = _Signals(request, oauth_provider)
     try:
+        context = _context(request, bridge)
         response = handle_callback(
             oauth_provider,
             HTTPRequest.from_django(request),
-            _context(request, bridge),
-            login=DjangoLogin(request, bridge),
+            context,
+            login=DjangoLogin(request, mfa=context.mfa),
             on_verified=bridge.verified,
         )
     except PermissionDenied as error:

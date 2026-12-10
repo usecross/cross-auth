@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from functools import cache
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -18,6 +18,7 @@ from django.utils.module_loading import import_string
 
 from cross_auth._clients import ClientResolver
 from cross_auth._config import AccountLinkingConfig
+from cross_auth._mfa import MFAConfig, resolve_config
 from cross_auth.social_providers.oauth import OAuth2Provider
 
 
@@ -62,10 +63,7 @@ def create_user(
             "The default Cross Auth user factory needs a user model managed by "
             "django.contrib.auth.models.UserManager; set CROSS_AUTH['CREATE_USER']"
         )
-    user = manager.create_user(email, email=email, **extra_fields)
-    if not isinstance(user, AbstractBaseUser):
-        raise TypeError("UserManager.create_user did not return a user")
-    return user
+    return manager.create_user(email, email=email, **extra_fields)
 
 
 @dataclass(frozen=True)
@@ -93,6 +91,27 @@ class ProviderTokenSettings:
     decrypt: Callable[[str], str | None]
 
 
+# Decides whether a sign-in needs 2FA: the native user and the provider ID
+# of a Cross Auth sign-in, or None for Django's own logins.
+DjangoRequiresMFA = Callable[[AbstractBaseUser, str | None], bool]
+
+
+@dataclass(frozen=True)
+class MFASettings:
+    """``CROSS_AUTH["MFA"]``: two-factor authentication."""
+
+    # Core's config['mfa'], without the verify URL and the encryption keys,
+    # which are filled in for each request.
+    config: MFAConfig
+    # None: core's default rule, with require_for_providers.
+    requires_mfa: DjangoRequiresMFA | None
+    # Whether config has the application's own encrypt and decrypt.
+    custom_encryption: bool
+    # The application's own verify page: a URL name or path. None: the
+    # library's cross_auth:mfa_verify page.
+    verify_url: str | None = None
+
+
 @dataclass(frozen=True)
 class CrossAuthSettings:
     providers: Mapping[str, OAuth2Provider]
@@ -114,6 +133,8 @@ class CrossAuthSettings:
     oauth_server: OAuthServerSettings | None
     # None: providers' access and refresh tokens are not stored.
     provider_tokens: ProviderTokenSettings | None
+    # None: two-factor authentication is off.
+    mfa: MFASettings | None = None
 
 
 _KNOWN_KEYS = frozenset(
@@ -128,6 +149,7 @@ _KNOWN_KEYS = frozenset(
         "SESSION_STORE_IP",
         "OAUTH_SERVER",
         "PROVIDER_TOKENS",
+        "MFA",
     }
 )
 _ACCOUNT_LINKING_KEYS = frozenset({"enabled", "allow_different_emails"})
@@ -144,7 +166,7 @@ _MAX_SESSION_ACTIVITY_INTERVAL = 365 * 24 * 60 * 60
 
 
 def _bool(
-    raw: Mapping[Any, object], key: str, default: bool, *, prefix: str = ""
+    raw: Mapping[str, object], key: str, default: bool, *, prefix: str = ""
 ) -> bool:
     value = raw.get(key, default)
     if not isinstance(value, bool):
@@ -166,6 +188,17 @@ def _seconds(
             f"{maximum}"
         )
     return timedelta(seconds=value)
+
+
+def _function(
+    path: object, setting: str, *, what: str = "a function"
+) -> Callable[..., Any]:
+    if not isinstance(path, str):
+        raise ImproperlyConfigured(f"{setting} must be the dotted path of {what}")
+    function = import_string(path)
+    if not callable(function):
+        raise ImproperlyConfigured(f"{setting} {path!r} is not callable")
+    return function
 
 
 def _providers(value: object) -> dict[str, OAuth2Provider]:
@@ -206,7 +239,7 @@ def _account_linking(value: object) -> AccountLinkingConfig:
 
 
 def _token_age(
-    raw: Mapping[Any, object], key: str, default: int | None, *, minimum: int
+    raw: Mapping[str, object], key: str, default: int | None, *, minimum: int
 ) -> int | None:
     value = raw.get(key, default)
     if value is None and default is None:
@@ -233,37 +266,27 @@ def _oauth_server(value: object) -> OAuthServerSettings | None:
         # Core compares a token's times with the current time in UTC; without
         # time zone support Django hands back naive local times.
         raise ImproperlyConfigured("CROSS_AUTH['OAUTH_SERVER'] needs USE_TZ = True")
-
-    return _oauth_server_settings(value)
-
-
-def _oauth_server_settings(raw: Mapping[Any, object]) -> OAuthServerSettings:
-    unknown = set(raw) - _OAUTH_SERVER_KEYS
+    unknown = set(value) - _OAUTH_SERVER_KEYS
     if unknown:
         raise ImproperlyConfigured(
             "Unsupported CROSS_AUTH['OAUTH_SERVER'] key(s): "
             + ", ".join(sorted(map(str, unknown)))
         )
 
-    path = raw.get("get_client")
-    if not isinstance(path, str):
-        raise ImproperlyConfigured(
-            "CROSS_AUTH['OAUTH_SERVER']['get_client'] must be the dotted path of "
-            "a function that returns the OAuthClient with a client ID, or None"
-        )
-    get_client = import_string(path)
-    if not callable(get_client):
-        raise ImproperlyConfigured(
-            f"CROSS_AUTH['OAUTH_SERVER']['get_client'] {path!r} is not callable"
-        )
-
-    token_max_age = _token_age(raw, "token_max_age", _DEFAULT_TOKEN_MAX_AGE, minimum=1)
+    get_client = _function(
+        value.get("get_client"),
+        "CROSS_AUTH['OAUTH_SERVER']['get_client']",
+        what="a function that returns the OAuthClient with a client ID, or None",
+    )
+    token_max_age = _token_age(
+        value, "token_max_age", _DEFAULT_TOKEN_MAX_AGE, minimum=1
+    )
     assert token_max_age is not None
 
     return OAuthServerSettings(
         get_client=get_client,
         token_max_age=token_max_age,
-        token_update_age=_token_age(raw, "token_update_age", None, minimum=0),
+        token_update_age=_token_age(value, "token_update_age", None, minimum=0),
     )
 
 
@@ -280,34 +303,87 @@ def _provider_tokens(value: object) -> ProviderTokenSettings | None:
     if not settings.USE_TZ:
         # Core passes token expiry times as aware datetimes.
         raise ImproperlyConfigured("CROSS_AUTH['PROVIDER_TOKENS'] needs USE_TZ = True")
-    return _provider_token_settings(value)
-
-
-def _provider_token_settings(raw: Mapping[Any, object]) -> ProviderTokenSettings:
     return ProviderTokenSettings(
-        encrypt=_token_function(raw, "encrypt"),
-        decrypt=_token_function(raw, "decrypt"),
+        encrypt=_function(value["encrypt"], "CROSS_AUTH['PROVIDER_TOKENS']['encrypt']"),
+        decrypt=_function(value["decrypt"], "CROSS_AUTH['PROVIDER_TOKENS']['decrypt']"),
     )
 
 
-def _token_function(raw: Mapping[Any, object], key: str) -> Callable[[str], Any]:
-    path = raw[key]
-    if not isinstance(path, str):
+_MFA_PATH_KEYS = ("encrypt", "decrypt", "requires_mfa")
+_MFA_KEYS = frozenset(
+    {
+        "issuer",
+        "require_for_providers",
+        "allow_unverified_email",
+        "challenge_ttl",
+        "max_attempts",
+        "lockout_failures",
+        "lockout_seconds",
+        "reauthentication_max_age",
+        "totp_tolerance",
+        "verify_url",
+        *_MFA_PATH_KEYS,
+    }
+)
+
+
+def _mfa(value: object) -> MFASettings | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise ImproperlyConfigured("CROSS_AUTH['MFA'] must be a dict")
+    unknown = set(value) - _MFA_KEYS
+    if unknown:
         raise ImproperlyConfigured(
-            f"CROSS_AUTH['PROVIDER_TOKENS']['{key}'] must be the dotted path of a "
-            "function"
+            "Unsupported CROSS_AUTH['MFA'] key(s): "
+            + ", ".join(sorted(map(str, unknown)))
         )
-    function = import_string(path)
-    if not callable(function):
+    if not settings.USE_TZ:
+        # Core compares stored times with the current time in UTC.
+        raise ImproperlyConfigured("CROSS_AUTH['MFA'] needs USE_TZ = True")
+    functions = {
+        key: _function(value[key], f"CROSS_AUTH['MFA']['{key}']")
+        for key in _MFA_PATH_KEYS
+        if value.get(key) is not None
+    }
+    if ("encrypt" in functions) != ("decrypt" in functions):
         raise ImproperlyConfigured(
-            f"CROSS_AUTH['PROVIDER_TOKENS']['{key}'] {path!r} is not callable"
+            "CROSS_AUTH['MFA'] needs both 'encrypt' and 'decrypt', or neither"
         )
-    return function
+    verify_url = value.get("verify_url")
+    if verify_url is not None and (not isinstance(verify_url, str) or not verify_url):
+        raise ImproperlyConfigured(
+            "CROSS_AUTH['MFA']['verify_url'] must be a URL name or path"
+        )
+    config: dict[str, object] = {
+        key: value[key]
+        for key in value
+        if key not in _MFA_PATH_KEYS and key != "verify_url"
+    }
+    custom = "encrypt" in functions
+    if custom:
+        config["encrypt"] = functions["encrypt"]
+        config["decrypt"] = functions["decrypt"]
+    try:
+        # Checked with stand-in keys: the real ones come from SECRET_KEY.
+        resolve_config({**config, **({} if custom else {"secret_keys": ["check"]})})
+    except ValueError as error:
+        raise ImproperlyConfigured(
+            str(error).replace("config['mfa']", "CROSS_AUTH['MFA']")
+        ) from error
+    return MFASettings(
+        config=cast(MFAConfig, config),
+        requires_mfa=functions.get("requires_mfa"),
+        custom_encryption=custom,
+        verify_url=verify_url,
+    )
 
 
 @cache
 def get_settings() -> CrossAuthSettings:
-    raw: Mapping[str, Any] = getattr(settings, "CROSS_AUTH", {})
+    raw = getattr(settings, "CROSS_AUTH", {})
+    if not isinstance(raw, Mapping):
+        raise ImproperlyConfigured("CROSS_AUTH must be a dict")
     unknown = set(raw) - _KNOWN_KEYS
     if unknown:
         raise ImproperlyConfigured(
@@ -315,17 +391,8 @@ def get_settings() -> CrossAuthSettings:
         )
 
     factory: UserFactory = create_user
-    factory_path = raw.get("CREATE_USER")
-    if factory_path is not None:
-        if not isinstance(factory_path, str):
-            raise ImproperlyConfigured(
-                "CROSS_AUTH['CREATE_USER'] must be the dotted path of a function"
-            )
-        factory = import_string(factory_path)
-        if not callable(factory):
-            raise ImproperlyConfigured(
-                f"CROSS_AUTH['CREATE_USER'] {factory_path!r} is not callable"
-            )
+    if raw.get("CREATE_USER") is not None:
+        factory = _function(raw["CREATE_USER"], "CROSS_AUTH['CREATE_USER']")
 
     base_url = raw.get("BASE_URL")
     if base_url is not None and not (
@@ -351,6 +418,7 @@ def get_settings() -> CrossAuthSettings:
         session_store_ip=_bool(raw, "SESSION_STORE_IP", True),
         oauth_server=_oauth_server(raw.get("OAUTH_SERVER")),
         provider_tokens=_provider_tokens(raw.get("PROVIDER_TOKENS")),
+        mfa=_mfa(raw.get("MFA")),
     )
 
 

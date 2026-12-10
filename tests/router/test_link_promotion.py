@@ -10,9 +10,13 @@ from fastapi.testclient import TestClient
 from cross_auth._session import get_session
 from tests.conftest import SocialAccount
 
-from .conftest import mock_token_and_userinfo, start_provider_auth
-from .test_link_flow import _LINK_CODE_VERIFIER, _store_link_code
-from .test_shared_connections import _client, personal_account  # noqa: F401
+from .conftest import (
+    LINK_CODE_VERIFIER,
+    mock_token_and_userinfo,
+    linking_client,
+    start_provider_auth,
+    store_link_code,
+)
 
 
 @pytest.fixture
@@ -35,7 +39,7 @@ def finalize(client, code, *, allow_login):
         headers={"Authorization": "Bearer test"},
         json={
             "link_code": code,
-            "code_verifier": _LINK_CODE_VERIFIER,
+            "code_verifier": LINK_CODE_VERIFIER,
             "allow_login": allow_login,
         },
     )
@@ -53,10 +57,10 @@ def test_link_can_enable_but_never_disable_login(
     allow_login,
 ):
     connection.is_login_method = already_login
-    code = _store_link_code(secondary_storage)
+    code = store_link_code(secondary_storage)
     mock_token_and_userinfo(email="test@example.com", provider_user_id="patrick91")
 
-    with _client(build_auth, accounts_storage, shared=False) as client:
+    with linking_client(build_auth, accounts_storage, shared=False) as client:
         response = finalize(client, code, allow_login=allow_login)
 
     assert response.status_code == 200
@@ -69,10 +73,10 @@ def test_link_can_enable_but_never_disable_login(
 def test_promoted_connection_can_sign_in(
     build_auth, accounts_storage, secondary_storage, session_storage, connection
 ):
-    code = _store_link_code(secondary_storage)
+    code = store_link_code(secondary_storage)
     mock_token_and_userinfo(email="test@example.com", provider_user_id="patrick91")
 
-    with _client(build_auth, accounts_storage, shared=False) as client:
+    with linking_client(build_auth, accounts_storage, shared=False) as client:
         assert finalize(client, code, allow_login=True).status_code == 200
 
         _, state = start_provider_auth(client, "/fake/login")
@@ -92,15 +96,15 @@ def test_promotion_preserves_single_login_owner(
     build_auth,
     accounts_storage,
     secondary_storage,
-    personal_account,  # noqa: F811 - imported pytest fixture
+    personal_account,
     connection,
     other_login_owner,
 ):
     personal_account.is_login_method = other_login_owner
-    code = _store_link_code(secondary_storage)
+    code = store_link_code(secondary_storage)
     mock_token_and_userinfo(provider_user_id="patrick91")
 
-    with _client(build_auth, accounts_storage) as client:
+    with linking_client(build_auth, accounts_storage) as client:
         response = finalize(client, code, allow_login=True)
 
     if other_login_owner:
@@ -121,10 +125,10 @@ def test_unverified_identity_cannot_promote_connection(
     build_auth, accounts_storage, secondary_storage, connection, fake_provider
 ):
     fake_provider.trust_email = False
-    code = _store_link_code(secondary_storage)
+    code = store_link_code(secondary_storage)
     mock_token_and_userinfo(provider_user_id="patrick91", email_verified=False)
 
-    with _client(build_auth, accounts_storage, shared=False) as client:
+    with linking_client(build_auth, accounts_storage, shared=False) as client:
         response = finalize(client, code, allow_login=True)
 
     assert response.status_code == 400
@@ -143,7 +147,7 @@ def test_finalize_hook_can_prevent_promotion(build_auth, secondary_storage, conn
 
     app = FastAPI()
     app.include_router(auth.router)
-    code = _store_link_code(secondary_storage)
+    code = store_link_code(secondary_storage)
     mock_token_and_userinfo(email="test@example.com", provider_user_id="patrick91")
 
     with TestClient(app) as client:

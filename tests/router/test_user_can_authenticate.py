@@ -20,9 +20,7 @@ import respx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from cross_auth import User
 from cross_auth._session import create_session
-from cross_auth.exceptions import CrossAuthException
 from cross_auth.fastapi import CrossAuth
 from cross_auth.hooks import (
     AfterOAuthCallbackEvent,
@@ -30,60 +28,22 @@ from cross_auth.hooks import (
     AfterSocialAccountUpdateEvent,
     BeforeSocialAccountUpdateEvent,
 )
-from tests.conftest import SocialAccount
+from tests.conftest import SUSPENDED, Rule, SocialAccount
 
 from .conftest import (
     APP_OAUTH_SERVER,
+    AUTHZ_PARAMS,
+    LINK_CODE_VERIFIER,
     load_auth_request,
     mock_token_and_userinfo,
     start_provider_auth,
+    store_link_code,
 )
-from .test_link_flow import _LINK_CODE_VERIFIER, _store_link_code
-from .test_token_flow import _AUTHZ_PARAMS
 
-# Not the generic refusal's 403, so a response shows whose status it has.
-SUSPENDED = CrossAuthException("account_suspended", "Account suspended", 423)
 SUSPENDED_BODY = {
     "error": "account_suspended",
     "error_description": "Account suspended",
 }
-
-
-class Rule:
-    """Refuses the user ids in ``refused`` and records each user it checks.
-
-    It refuses with False or, when set, with ``error``: raised, or returned
-    with ``returns``.
-    """
-
-    def __init__(self) -> None:
-        self.refused: set[str] = set()
-        self.error: CrossAuthException | None = None
-        self.returns = False
-        self.checked: list[str] = []
-
-    def __call__(self, user: User) -> bool | CrossAuthException:
-        self.checked.append(str(user.id))
-        if str(user.id) not in self.refused:
-            return True
-        if self.error is None:
-            return False
-        if self.returns:
-            return self.error
-        raise self.error
-
-
-@pytest.fixture
-def rule() -> Rule:
-    return Rule()
-
-
-@pytest.fixture(params=["raised", "returned"])
-def own_error_rule(request: pytest.FixtureRequest, rule: Rule) -> Rule:
-    """A rule that refuses with SUSPENDED, which sign-in answers either way."""
-    rule.error = SUSPENDED
-    rule.returns = request.param == "returned"
-    return rule
 
 
 @pytest.fixture
@@ -256,7 +216,7 @@ def test_token_callback_refuses_on_the_clients_error_redirect(
     mock_token_and_userinfo(email="test@example.com")
 
     with _client(auth) as client:
-        _, state = start_provider_auth(client, "/fake/authorize", params=_AUTHZ_PARAMS)
+        _, state = start_provider_auth(client, "/fake/authorize", params=AUTHZ_PARAMS)
         response = _callback(client, state)
 
     assert response.status_code == 302
@@ -282,7 +242,7 @@ def test_token_callback_sends_the_rules_own_error_to_the_client(
     mock_token_and_userinfo(email="test@example.com")
 
     with _client(auth) as client:
-        _, state = start_provider_auth(client, "/fake/authorize", params=_AUTHZ_PARAMS)
+        _, state = start_provider_auth(client, "/fake/authorize", params=AUTHZ_PARAMS)
         response = _callback(client, state)
 
     assert response.status_code == 302
@@ -400,7 +360,7 @@ def _finalize(client: TestClient, code: str, *, allow_login: bool):
         headers={"Authorization": "Bearer test"},
         json={
             "link_code": code,
-            "code_verifier": _LINK_CODE_VERIFIER,
+            "code_verifier": LINK_CODE_VERIFIER,
             "allow_login": allow_login,
         },
     )
@@ -428,7 +388,7 @@ def test_finalize_link_refuses_a_new_way_to_sign_in(
 
     with _client(auth) as client:
         response = _finalize(
-            client, _store_link_code(secondary_storage), allow_login=True
+            client, store_link_code(secondary_storage), allow_login=True
         )
 
     assert response.status_code == 403
@@ -446,7 +406,7 @@ def test_finalize_link_refuses_with_the_rules_own_error(
 
     with _client(auth) as client:
         response = _finalize(
-            client, _store_link_code(secondary_storage), allow_login=True
+            client, store_link_code(secondary_storage), allow_login=True
         )
 
     assert response.status_code == 423
@@ -464,7 +424,7 @@ def test_finalize_link_still_links_a_connection(
 
     with _client(auth) as client:
         response = _finalize(
-            client, _store_link_code(secondary_storage), allow_login=False
+            client, store_link_code(secondary_storage), allow_login=False
         )
 
     assert response.status_code == 200
@@ -550,7 +510,7 @@ def default_resolver_auth(
 ) -> CrossAuth:
     return CrossAuth(
         providers=[fake_provider],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         oauth_server=APP_OAUTH_SERVER,

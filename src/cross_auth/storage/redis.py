@@ -9,6 +9,21 @@ if TYPE_CHECKING:
 RedisValue = bytes | str | None
 
 
+# A new counter gets its expiry; one with a TTL of 0 or less has already
+# expired, so it is not kept. A live counter keeps the expiry it has.
+_INCREMENT_SCRIPT = """
+local count = redis.call('INCR', KEYS[1])
+if count == 1 then
+    if tonumber(ARGV[1]) > 0 then
+        redis.call('EXPIRE', KEYS[1], ARGV[1])
+    else
+        redis.call('DEL', KEYS[1])
+    end
+end
+return count
+"""
+
+
 def _decode(value: RedisValue) -> str | None:
     """Normalize a redis response to ``str | None``.
 
@@ -50,23 +65,6 @@ class RedisStorage:
     """
 
     def __init__(self, client: Redis):
-        self._owns_client = False
-        self._set_client(client)
-
-    @classmethod
-    def from_url(cls, url: str, **kwargs: Any) -> Self:
-        """Create storage that owns a synchronous redis-py client.
-
-        ``kwargs`` are passed to ``redis.Redis.from_url``. Call ``close()``
-        during application shutdown to release its connection pool.
-        """
-        from redis import Redis
-
-        storage = cls(Redis.from_url(url, **kwargs))
-        storage._owns_client = True
-        return storage
-
-    def _set_client(self, client: Redis) -> None:
         # A synchronous client's `get` returns a value directly; an async
         # client's does too (it just hands back the coroutine created by its
         # own async execute_command), so `get` itself doesn't look like a
@@ -82,6 +80,20 @@ class RedisStorage:
                 f"unawaited coroutine instead of a value."
             )
         self._client = client
+        self._owns_client = False
+
+    @classmethod
+    def from_url(cls, url: str, **kwargs: Any) -> Self:
+        """Create storage that owns a synchronous redis-py client.
+
+        ``kwargs`` are passed to ``redis.Redis.from_url``. Call ``close()``
+        during application shutdown to release its connection pool.
+        """
+        from redis import Redis
+
+        storage = cls(Redis.from_url(url, **kwargs))
+        storage._owns_client = True
+        return storage
 
     def close(self) -> None:
         """Close the client created by ``from_url``.
@@ -116,3 +128,12 @@ class RedisStorage:
         Uses Redis ``GETDEL``, available on server 6.2 and newer.
         """
         return _decode(self._client.getdel(key))
+
+    def increment(self, key: str, ttl: int) -> int:
+        """Atomically add one to a counter and return the new count.
+
+        A script runs ``INCR`` and gives a new counter its expiry, so no
+        counter is left without one. Being one command on one key, it also
+        works on Redis Cluster, which refuses ``MULTI`` pipelines.
+        """
+        return int(self._client.eval(_INCREMENT_SCRIPT, 1, key, ttl))

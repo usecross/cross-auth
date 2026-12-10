@@ -246,6 +246,7 @@ def create_session(
     token_prefix: str | None = None,
     login_method: str | None = None,
     store_ip: bool = True,
+    mfa_method: str | None = None,
 ) -> tuple[str, SessionRecord]:
     session_token = (
         secrets.token_urlsafe(32)
@@ -255,6 +256,9 @@ def create_session(
     now = datetime.now(tz=timezone.utc)
     expires_at = now + timedelta(seconds=max_age)
     cleaned_metadata = clean_session_metadata(metadata)
+    # Passed only after 2FA, so session storages written before it keep
+    # working in applications that do not turn it on.
+    extra = {} if mfa_method is None else {"mfa_method": mfa_method}
     session_record = storage.create(
         token_hash=hash_session_token(session_token, token_hasher),
         user_id=user_id,
@@ -267,6 +271,7 @@ def create_session(
         ip=cleaned_metadata["ip"] if store_ip else None,
         last_active_at=now,
         login_method=login_method,
+        **extra,
     )
     return session_token, session_record
 
@@ -276,8 +281,12 @@ def get_session(
     storage: SessionStorage,
     config: SessionConfig | None = None,
 ) -> SessionRecord | None:
-    result = _get_session(session_token, storage, resolve_config(config))
-    return result[0] if result is not None else None
+    resolved = resolve_config(config)
+    session = _find_session(session_token, storage, resolved)
+    if session is None:
+        return None
+    result = _refresh_session(session, storage, resolved)
+    return None if result is None else result[0]
 
 
 @dataclass(frozen=True)
@@ -348,25 +357,6 @@ def _find_session(
     )
 
 
-def _get_session(
-    session_token: str,
-    storage: SessionStorage,
-    resolved: SessionConfig,
-    *,
-    refresh: bool = True,
-) -> tuple[SessionRecord, bool] | None:
-    """Resolve a session by token, returning (record, refreshed).
-
-    See ``_refresh_session`` for ``refreshed``.
-    """
-    session = _find_session(session_token, storage, resolved)
-    if session is None:
-        return None
-    if not refresh:
-        return session, False
-    return _refresh_session(session, storage, resolved)
-
-
 def _refresh_session(
     session: SessionRecord, storage: SessionStorage, resolved: SessionConfig
 ) -> tuple[SessionRecord, bool] | None:
@@ -379,7 +369,7 @@ def _refresh_session(
     roll the session forward can still update its ``last_active_at``.
     """
     now = datetime.now(tz=timezone.utc)
-    update_age = resolved.get("update_age")
+    update_age = resolved["update_age"]
     if update_age is None or now - session.updated_at < timedelta(seconds=update_age):
         return _record_activity(session, storage, resolved, now), False
 
@@ -408,7 +398,7 @@ def _record_activity(
     activity. The storage keeps it best-effort: it handles its own database
     errors, so an exception it raises is a bug and propagates.
     """
-    activity_interval = resolved.get("activity_interval")
+    activity_interval = resolved["activity_interval"]
     if activity_interval is None or not isinstance(storage, SessionActivityStorage):
         return session
 
@@ -447,21 +437,6 @@ def get_user_session(
     return session
 
 
-def delete_session(
-    session_token: str,
-    storage: SessionStorage,
-    config: SessionConfig | None = None,
-) -> None:
-    resolved = resolve_config(config)
-    now = datetime.now(tz=timezone.utc)
-    session = storage.get(
-        token_hash=hash_session_token(session_token, resolved["token_hasher"]),
-        now=now,
-    )
-    if session is not None:
-        storage.revoke(session.id, revoked_at=now)
-
-
 def _build_cookie(
     value: str,
     max_age: int,
@@ -494,30 +469,6 @@ def make_clear_cookie(
     return _build_cookie("", 0, resolve_config(config))
 
 
-def get_current_user(
-    request: HTTPRequest,
-    storage: SessionStorage,
-    accounts_storage: AccountsStorage,
-    config: SessionConfig | None = None,
-    *,
-    user_can_authenticate: UserCanAuthenticate | None = None,
-) -> User | None:
-    """Return the user of the request's session, or ``None``.
-
-    A session whose user is not found, or refused by ``user_can_authenticate``
-    with False or a returned ``CrossAuthException``, counts as no session; a
-    ``CrossAuthException`` it raises propagates.
-    """
-    resolution = resolve_current_session(
-        request,
-        storage,
-        config,
-        accounts_storage=accounts_storage,
-        user_can_authenticate=user_can_authenticate,
-    )
-    return None if resolution is None else resolution.user
-
-
 @dataclass(frozen=True)
 class ResolvedSession:
     record: SessionRecord
@@ -539,10 +490,10 @@ def resolve_current_session(
 ) -> ResolvedSession | None:
     """Resolve the request's session, preferring the cookie over a bearer token.
 
-    Unlike ``get_current_session`` this also reports the transport the token
-    arrived on and whether the record was just refreshed, so a response-aware
-    caller can roll the session cookie forward. Set ``refresh=False`` when
-    resolving a session for logout so it is not extended before revocation.
+    Reports the transport the token arrived on and whether the record was
+    just refreshed, so a response-aware caller can roll the session cookie
+    forward. Set ``refresh=False`` when resolving a session for logout so it
+    is not extended before revocation.
 
     With ``accounts_storage`` it also loads the session's user, before any
     refresh: if the user is not found, or refused by ``user_can_authenticate``
@@ -578,15 +529,6 @@ def resolve_current_session(
             return ResolvedSession(record, token, source, refreshed, user)
 
     return None
-
-
-def get_current_session(
-    request: HTTPRequest,
-    storage: SessionStorage,
-    config: SessionConfig | None = None,
-) -> SessionRecord | None:
-    resolution = resolve_current_session(request, storage, config)
-    return resolution.record if resolution is not None else None
 
 
 def get_bearer_token(request: HTTPRequest) -> str | None:

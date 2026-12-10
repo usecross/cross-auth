@@ -215,10 +215,6 @@ class _ClientFields(TypedDict):
     client_code_challenge_method: Literal["S256"]
 
 
-class _AuthorizationOptions(TypedDict, total=False):
-    login_hint: str | None
-
-
 def _client_fields(client: ClientAuthorization) -> _ClientFields:
     return {
         "client_id": client.client_id,
@@ -280,9 +276,11 @@ def begin_authorization(
     )
     cookie = _store_auth_request(context, request, data, binding)
 
-    options: _AuthorizationOptions = {}
-    if isinstance(flow, (SessionAuthorization, TokenAuthorization)):
-        options["login_hint"] = flow.login_hint
+    login_hint = (
+        flow.login_hint
+        if isinstance(flow, (SessionAuthorization, TokenAuthorization))
+        else None
+    )
 
     authorization_url = provider.build_authorization_url(
         provider_data=provider_data,
@@ -291,7 +289,7 @@ def begin_authorization(
         request=request,
         code_challenge=challenge,
         code_challenge_method=challenge_method,
-        **options,
+        login_hint=login_hint,
     )
 
     return StartedAuthorization(data, authorization_url, cookie)

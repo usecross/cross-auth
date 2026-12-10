@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import io
 import uuid
+from collections.abc import Callable
 from datetime import timedelta
+from typing import Any
 
 import pytest
 import time_machine
@@ -10,16 +12,11 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ImproperlyConfigured
 from django.core.management import call_command
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connections, transaction
 from django.test import override_settings
 from django.utils import timezone
 
-from cross_auth._storage import (
-    AccountsStorage,
-    SecondaryStorage,
-    SocialAccountCreate,
-    User,
-)
+from cross_auth import AccountsStorage, SecondaryStorage, SocialAccountCreate, User
 from cross_auth.django.models import ExpiringValue, SocialAccount
 from cross_auth.django.storage import (
     DjangoAccountsStorage,
@@ -566,6 +563,36 @@ class TestSecondaryStorage:
         assert secondary.get("key") is None
         secondary.delete("key")
 
+    def test_set_overwrites_a_key_another_writer_inserted_first(
+        self, secondary: DjangoSecondaryStorage
+    ) -> None:
+        """Of two first writes of a key, the one that loses the insert still
+        stores its value, as the later of two sets does."""
+        values = ExpiringValue.objects.using(secondary.alias)
+        inserted = False
+
+        def insert_after_the_update(
+            execute: Callable[..., Any],
+            sql: str,
+            params: Any,
+            many: bool,
+            context: dict[str, Any],
+        ) -> Any:
+            nonlocal inserted
+            result = execute(sql, params, many, context)
+            if not inserted and sql.lstrip().upper().startswith("UPDATE "):
+                inserted = True
+                values.create(key="state", value="theirs")
+            return result
+
+        with connections[secondary.alias].execute_wrapper(insert_after_the_update):
+            secondary.set("state", "ours", ttl=60)
+
+        assert inserted
+        row = values.get(key="state")
+        assert row.value == "ours"
+        assert row.expires_at is not None
+
     def test_values_expire(self, secondary: DjangoSecondaryStorage) -> None:
         with time_machine.travel(timezone.now(), tick=False) as clock:
             secondary.set("short", "value", ttl=10)
@@ -618,6 +645,25 @@ class TestSecondaryStorage:
         )
         assert results == [None, "new"]
         assert secondary.get("state") is None
+
+    def test_increment_counts_until_the_counter_expires(
+        self, secondary: DjangoSecondaryStorage
+    ) -> None:
+        with time_machine.travel(timezone.now(), tick=False) as clock:
+            assert [secondary.increment("n", ttl=10) for _ in range(3)] == [1, 2, 3]
+            clock.shift(timedelta(seconds=5))
+            # Counting does not extend the expiry.
+            assert secondary.increment("n", ttl=10) == 4
+            clock.shift(timedelta(seconds=6))
+            assert secondary.increment("n", ttl=10) == 1
+
+    @pytest.mark.django_db(transaction=True)
+    def test_concurrent_increments_count_every_attempt(
+        self, secondary: DjangoSecondaryStorage
+    ) -> None:
+        counts = run_in_threads(4, lambda index: secondary.increment("n", ttl=60))
+        # A thread that raised would leave its count out.
+        assert sorted(c for c in counts if isinstance(c, int)) == [1, 2, 3, 4]
 
     def test_pop_returns_a_value_once(self, secondary: DjangoSecondaryStorage) -> None:
         secondary.set("state", "value", ttl=60)

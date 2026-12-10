@@ -16,16 +16,21 @@ from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
-from cross_auth import CommitCallback, PasswordHasher, SecondaryStorage, User
+from cross_auth import CommitCallback, SecondaryStorage, User
 from cross_auth._session import create_session
 from cross_auth.exceptions import CrossAuthException
 from cross_auth.fastapi import CrossAuth, SessionCookieMiddleware
 from cross_auth.hooks import AfterSessionRevokeEvent, BeforeSessionRevokeEvent
 
-from ..conftest import TEST_PASSWORD, MemoryAccountsStorage, MemorySessionStorage
+from ..conftest import (
+    NEW_PASSWORD,
+    TEST_PASSWORD,
+    MemoryAccountsStorage,
+    MemorySessionStorage,
+    PasswordAccountsStorage,
+)
 from ..conftest import User as MemoryUser
 
-NEW_PASSWORD = "a new password"
 NOW = datetime(2026, 11, 13, 12, 0, tzinfo=UTC)
 
 
@@ -33,19 +38,6 @@ class PasswordChange(BaseModel):
     current_password: str | None = TEST_PASSWORD
     new_password: str = NEW_PASSWORD
     revoke_other_sessions: bool = True
-
-
-class PasswordAccountsStorage(MemoryAccountsStorage):
-    """The memory accounts storage, able to store new passwords."""
-
-    def set_password(
-        self, user_id: Any, password: str, *, password_hasher: PasswordHasher
-    ) -> MemoryUser | None:
-        user = self.find_user_by_id(user_id)
-        if user is None:
-            return None
-        user.hashed_password = password_hasher.hash(password)
-        return user
 
 
 class DeferredPasswordAccountsStorage(PasswordAccountsStorage):
@@ -64,7 +56,7 @@ def _auth(
     kwargs.setdefault("config", {"session": {"cookies": {"secure": False}}})
     return CrossAuth(
         providers=[],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         **kwargs,

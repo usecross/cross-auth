@@ -7,18 +7,20 @@ import secrets
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 from cross_web import HTTPRequest
+from cross_web import Response as CrossWebResponse
 from pydantic import BaseModel, ValidationError
 
 from ._accounts import (
     VerifiedIdentityGuard,
     _check_login_link_email,
+    _same_id,
     attach_social_account,
+    require_committed_accounts,
     resolve_user_for_sign_in,
 )
-from ._accounts import require_committed_accounts as _require_committed_accounts
 from ._authorization import (
     _AUTH_REQUEST_KEY,
     _AUTH_REQUEST_TTL,
@@ -37,9 +39,7 @@ from ._authorization import (
     _proxy_redirect_uri,
     begin_authorization,
 )
-from ._authorization_code import AUTH_CODE_KEY as _AUTH_CODE_KEY
-from ._authorization_code import AUTH_CODE_TTL as _AUTH_CODE_TTL
-from ._authorization_code import AuthorizationCodeGrantData
+from ._authorization_code import store_authorization_code
 from ._context import Context
 from ._login import (
     BrowserLogin,
@@ -47,8 +47,10 @@ from ._login import (
     logout_session,
     run_now,
 )
+from ._mfa import SecondFactorRequired
+from ._mfa_flow import browser_challenge
 from ._session import request_metadata
-from ._storage import CommitCallback, User
+from ._storage import User
 from .exceptions import CrossAuthException
 from .hooks import (
     AfterOAuthAuthorizeEvent,
@@ -81,6 +83,8 @@ logger = logging.getLogger(__name__)
 
 EXPECTED_OAUTH_CALLBACK_ERRORS = {"access_denied"}
 
+_FORM_POST_KEY = "oauth:form_post:{resume}"
+
 
 class LogoutRequest(BaseModel):
     scope: LogoutScope = "current"
@@ -110,8 +114,16 @@ def _is_safe_next_url(next_url: str) -> bool:
     return True
 
 
-def _same_id(left: Any, right: Any) -> bool:
-    return str(left) == str(right)
+def _next_url(request: HTTPRequest, context: Context, next_url: str | None) -> str:
+    next_url = next_url or request.query_params.get("next") or context.default_next_url
+    return next_url if _is_safe_next_url(next_url) else context.default_next_url
+
+
+def _require_user(request: HTTPRequest, context: Context, description: str) -> User:
+    user = context.get_user_from_request(request)
+    if user is None:
+        raise CrossAuthException("unauthorized", description, status_code=401)
+    return user
 
 
 def _exception_response(e: CrossAuthException) -> Response:
@@ -149,13 +161,10 @@ def logout(request: HTTPRequest, context: Context) -> Response:
             session_storage=context.session_storage,
             session_config=context.session_config,
             scope=logout_request.scope,
+            mfa=context.mfa,
         )
     except CrossAuthException as e:
-        return Response.error(
-            e.error,
-            error_description=e.error_description,
-            status_code=e.status_code,
-        )
+        return _exception_response(e)
     return cast(Response, response)
 
 
@@ -166,15 +175,11 @@ def disconnect_provider(
 ) -> Response:
     """DELETE /{provider}/social-accounts[/{social_account_id}] — detach account."""
     try:
-        user = context.get_user_from_request(request)
+        user = _require_user(
+            request, context, "Must be logged in to disconnect a social account"
+        )
     except CrossAuthException as e:
         return _exception_response(e)
-    if user is None:
-        return Response.error(
-            "unauthorized",
-            error_description="Must be logged in to disconnect a social account",
-            status_code=401,
-        )
 
     if (social_account_id := request.path_params.get("social_account_id")) is None:
         provider_accounts = [
@@ -221,11 +226,7 @@ def disconnect_provider(
             ),
         )
     except CrossAuthException as e:
-        return Response.error(
-            e.error,
-            error_description=e.error_description,
-            status_code=e.status_code,
-        )
+        return _exception_response(e)
 
     result = context.accounts_storage.disconnect_social_account(
         user_id=user.id,
@@ -277,16 +278,13 @@ def start_session_flow(
     Framework adapters may pass ``next_url`` instead. Falls back to
     context.default_next_url.
     """
-    next_url = next_url or request.query_params.get("next") or context.default_next_url
-    if not _is_safe_next_url(next_url):
-        next_url = context.default_next_url
-
     attempt = begin_authorization(
         provider,
         request,
         context,
         SessionAuthorization(
-            next_url=next_url, login_hint=request.query_params.get("login_hint")
+            next_url=_next_url(request, context, next_url),
+            login_hint=request.query_params.get("login_hint"),
         ),
     )
     return Response.redirect(
@@ -310,26 +308,20 @@ def start_connect_flow(
     Supports ?next=/some/path to control post-connect redirect.
     """
     try:
-        user = context.get_user_from_request(request)
+        user = _require_user(
+            request, context, "Must be logged in to connect a social account"
+        )
     except CrossAuthException as e:
         return _exception_response(e)
-    if user is None:
-        return Response.error(
-            "unauthorized",
-            error_description="Must be logged in to connect a social account",
-            status_code=401,
-        )
-
-    next_url = next_url or request.query_params.get("next") or context.default_next_url
-    if not _is_safe_next_url(next_url):
-        next_url = context.default_next_url
 
     attempt = begin_authorization(
         provider,
         request,
         context,
         ConnectAuthorization(
-            user_id=str(user.id), next_url=next_url, allow_login=allow_login
+            user_id=str(user.id),
+            next_url=_next_url(request, context, next_url),
+            allow_login=allow_login,
         ),
     )
     return Response.redirect(
@@ -368,44 +360,27 @@ def start_token_flow(
         return Response.error("invalid_redirect_uri")
 
     client_state = request.query_params.get("state")
+
+    def invalid_request(description: str) -> Response:
+        return Response.error_redirect(
+            redirect_uri,
+            error="invalid_request",
+            error_description=description,
+            state=client_state,
+        )
+
     response_type = request.query_params.get("response_type")
-
     if not response_type:
-        return Response.error_redirect(
-            redirect_uri,
-            error="invalid_request",
-            error_description="No response type provided",
-            state=client_state,
-        )
-
+        return invalid_request("No response type provided")
     if response_type != "code":
-        return Response.error_redirect(
-            redirect_uri,
-            error="invalid_request",
-            error_description="Unsupported response type",
-            state=client_state,
-        )
+        return invalid_request("Unsupported response type")
 
     code_challenge = request.query_params.get("code_challenge")
     code_challenge_method = request.query_params.get("code_challenge_method")
-
     if not code_challenge:
-        return Response.error_redirect(
-            redirect_uri,
-            error="invalid_request",
-            error_description="No code challenge provided",
-            state=client_state,
-        )
-
+        return invalid_request("No code challenge provided")
     if code_challenge_method != "S256":
-        return Response.error_redirect(
-            redirect_uri,
-            error="invalid_request",
-            error_description="Unsupported code challenge method",
-            state=client_state,
-        )
-
-    validated_code_challenge_method = cast(Literal["S256"], code_challenge_method)
+        return invalid_request("Unsupported code challenge method")
 
     login_hint = request.query_params.get("login_hint")
 
@@ -438,7 +413,7 @@ def start_token_flow(
                 redirect_uri=redirect_uri,
                 state=client_state,
                 code_challenge=code_challenge,
-                code_challenge_method=validated_code_challenge_method,
+                code_challenge_method=code_challenge_method,
             ),
             login_hint=authorize_event.login_hint,
         ),
@@ -454,7 +429,7 @@ def start_token_flow(
             client_state=client_state,
             login_hint=authorize_event.login_hint,
             code_challenge=code_challenge,
-            code_challenge_method=validated_code_challenge_method,
+            code_challenge_method=code_challenge_method,
             state=attempt.data.state,
             authorization_url=attempt.authorization_url,
         ),
@@ -472,7 +447,7 @@ def handle_callback(
     *,
     login: BrowserLogin | None = None,
     on_verified: OnVerified | None = None,
-) -> Response:
+) -> CrossWebResponse:
     """GET/POST /{provider}/callback — provider redirects back here.
 
     Looks up the stored AuthRequest by state, then dispatches to the flow-specific
@@ -519,7 +494,7 @@ def _redirect_callback_to_get(
     """
     resume = secrets.token_urlsafe(32)
     context.secondary_storage.set(
-        f"oauth:form_post:{resume}",
+        _FORM_POST_KEY.format(resume=resume),
         callback_data.model_dump_json(),
         ttl=int(_AUTH_REQUEST_TTL.total_seconds()),
     )
@@ -543,7 +518,7 @@ def _handle_oauth_callback(
     """Handle the standard OAuth callback path after provider interception."""
     resume = request.query_params.get("resume") if request.method == "GET" else None
     if resume:
-        raw = context.secondary_storage.get(f"oauth:form_post:{resume}")
+        raw = context.secondary_storage.get(_FORM_POST_KEY.format(resume=resume))
         if raw is None:
             return Response.error(
                 "invalid_request", "Callback continuation has expired"
@@ -563,15 +538,7 @@ def _handle_oauth_callback(
     state = callback_data.state
     auth_request = _load_auth_request(context, state) if state else None
     if auth_request is None:
-        return _complete_oauth_callback(
-            provider,
-            request,
-            context,
-            callback_data,
-            None,
-            login=login,
-            on_verified=on_verified,
-        )
+        return _callback_without_request(context, callback_data)
 
     if auth_request.provider_id != provider.id:
         return Response.error("server_error", "Provider mismatch")
@@ -602,7 +569,10 @@ def _handle_oauth_callback(
                 "access_denied", "The account-linking user has changed", status_code=403
             )
 
-    if resume and context.secondary_storage.pop(f"oauth:form_post:{resume}") is None:
+    if (
+        resume
+        and context.secondary_storage.pop(_FORM_POST_KEY.format(resume=resume)) is None
+    ):
         return Response.error(
             "invalid_request", "Callback continuation has already been used"
         )
@@ -628,17 +598,48 @@ def _handle_oauth_callback(
     return response
 
 
+def _log_callback_error(error: str) -> None:
+    level = logging.INFO if error in EXPECTED_OAUTH_CALLBACK_ERRORS else logging.ERROR
+    logger.log(level, "OAuth error: %s", error)
+
+
+def _callback_without_request(
+    context: Context, callback_data: CallbackData
+) -> Response:
+    """Answer a callback whose stored request is missing or expired."""
+    if callback_data.error:
+        _log_callback_error(callback_data.error)
+        return Response.error_redirect(
+            context.default_next_url,
+            error=callback_data.error,
+            error_description=f"Authorization failed: {callback_data.error}",
+        )
+
+    if not callback_data.state:
+        return Response.error_redirect(
+            context.default_next_url,
+            error="invalid_request",
+            error_description="No state found in request",
+        )
+
+    return Response.error_redirect(
+        context.default_next_url,
+        error="session_expired",
+        error_description="The authorization request has expired. Please try again.",
+    )
+
+
 def _complete_oauth_callback(
     provider: OAuth2Provider,
     request: HTTPRequest,
     context: Context,
     callback_data: CallbackData,
-    auth_request: AuthRequest | None,
+    auth_request: AuthRequest,
     *,
     login: BrowserLogin | None,
     on_verified: OnVerified | None,
 ) -> Response:
-    if auth_request is not None and auth_request.flow in {"token", "link"}:
+    if auth_request.flow in {"token", "link"}:
         # Started before the OAuth server was removed: the callback stays mounted
         # for session and connect flows, so refuse here, before the provider
         # code is exchanged and without redirecting to the client's URI.
@@ -656,39 +657,12 @@ def _complete_oauth_callback(
                 "Callback is no longer registered for this client",
             )
 
-    state = callback_data.state
     if callback_data.error:
-        level = (
-            logging.INFO
-            if callback_data.error in EXPECTED_OAUTH_CALLBACK_ERRORS
-            else logging.ERROR
-        )
-        logger.log(level, "OAuth error: %s", callback_data.error)
-        if auth_request is not None:
-            return _flow_error(
-                auth_request,
-                error=callback_data.error,
-                error_description=f"Authorization failed: {callback_data.error}",
-            )
-
-        return Response.error_redirect(
-            context.default_next_url,
+        _log_callback_error(callback_data.error)
+        return _flow_error(
+            auth_request,
             error=callback_data.error,
             error_description=f"Authorization failed: {callback_data.error}",
-        )
-
-    if not state:
-        return Response.error_redirect(
-            context.default_next_url,
-            error="invalid_request",
-            error_description="No state found in request",
-        )
-
-    if auth_request is None:
-        return Response.error_redirect(
-            context.default_next_url,
-            error="session_expired",
-            error_description="The authorization request has expired. Please try again.",
         )
 
     if not callback_data.code:
@@ -744,27 +718,19 @@ def _complete_oauth_callback(
                 token_response=token_response,
             )
         except CrossAuthException as e:
-            return _flow_error(
-                auth_request,
-                error=e.error,
-                error_description=e.error_description,
-                status_code=e.status_code,
-            )
+            return _flow_exception(auth_request, e)
 
-    if auth_request.flow in {"session", "token"}:
-        return _complete_sign_in(
-            auth_request=auth_request,
-            provider=provider,
-            request=request,
-            context=context,
-            callback_data=callback_data,
-            token_response=token_response,
-            user_info=user_info,
-            validated=validated,
-            login=login,
-        )
-
-    return Response.error("server_error", error_description="Unknown flow")
+    return _complete_sign_in(
+        auth_request=auth_request,
+        provider=provider,
+        request=request,
+        context=context,
+        callback_data=callback_data,
+        token_response=token_response,
+        user_info=user_info,
+        validated=validated,
+        login=login,
+    )
 
 
 def _complete_sign_in(
@@ -781,9 +747,8 @@ def _complete_sign_in(
 ) -> Response:
     """Check login eligibility and complete a session or token sign-in."""
     identity_guard = VerifiedIdentityGuard.of(provider, validated, user_info)
-    provider_snapshot = identity_guard.provider
     callback_event = BeforeOAuthCallbackEvent(
-        provider=provider_snapshot,
+        provider=identity_guard.provider,
         request=request,
         user_info=user_info,
         validated_user_info=validated,
@@ -795,12 +760,7 @@ def _complete_sign_in(
             callback_event,
         )
     except CrossAuthException as e:
-        return _flow_error(
-            auth_request,
-            error=e.error,
-            error_description=e.error_description,
-            status_code=e.status_code,
-        )
+        return _flow_exception(auth_request, e)
 
     identity_guard.check("oauth.callback", callback_event)
     user_info = callback_event.user_info
@@ -817,14 +777,9 @@ def _complete_sign_in(
             token_response=token_response,
         )
     except CrossAuthException as e:
-        return _flow_error(
-            auth_request,
-            error=e.error,
-            error_description=e.error_description,
-            status_code=e.status_code,
-        )
+        return _flow_exception(auth_request, e)
 
-    _require_committed_accounts(context)
+    require_committed_accounts(context)
 
     after_event = AfterOAuthCallbackEvent(
         provider=provider,
@@ -846,45 +801,17 @@ def _complete_sign_in(
     )
 
     if auth_request.flow == "session":
-        try:
-            response, on_commit = _complete_session(
-                auth_request,
-                resolved_user.user,
-                context,
-                request,
-                login=login,
-            )
-        except CrossAuthException as e:
-            return _flow_error(
-                auth_request,
-                error=e.error,
-                error_description=e.error_description,
-                status_code=e.status_code,
-            )
-
-        on_commit(lambda: context.hooks.run_after("oauth.callback", after_event))
-
-        return response
-
-    if auth_request.flow == "token":
-        code, response = _complete_token(auth_request, resolved_user.user, context)
-        assert auth_request.client_redirect_uri is not None
-
-        # Account changes are committed (checked above) and secondary storage
-        # has no transactions, so the code is already durable.
-        context.hooks.run_after(
-            "oauth.callback",
-            replace(
-                after_event,
-                authorization_code=code,
-                redirect_uri=auth_request.client_redirect_uri,
-                client_state=auth_request.client_state,
-            ),
+        return _complete_session(
+            auth_request,
+            resolved_user.user,
+            context,
+            request,
+            login=login,
+            after_event=after_event,
         )
-
-        return response
-
-    return Response.error("server_error", error_description="Unknown flow")
+    return _complete_token(
+        auth_request, resolved_user.user, context, request, after_event
+    )
 
 
 def _flow_error(
@@ -911,6 +838,15 @@ def _flow_error(
         error,
         error_description=error_description,
         status_code=status_code,
+    )
+
+
+def _flow_exception(auth_request: AuthRequest, e: CrossAuthException) -> Response:
+    return _flow_error(
+        auth_request,
+        error=e.error,
+        error_description=e.error_description,
+        status_code=e.status_code,
     )
 
 
@@ -958,64 +894,102 @@ def _complete_session(
     request: HTTPRequest,
     *,
     login: BrowserLogin | None,
-) -> tuple[Response, Callable[[CommitCallback], None]]:
+    after_event: AfterOAuthCallbackEvent,
+) -> Response:
     next_url = auth_request.next_url or context.default_next_url
-    if login is not None:
-        on_commit = login.on_commit
-        response = cast(
-            Response,
-            login.login(
-                user,
-                response=Response.redirect(next_url),
-                login_method=auth_request.provider_id,
-            ),
-        )
-        return response, on_commit
-
     session_storage = context.session_storage
-    if not context.cookie_auth_enabled:
-        response = Response.error(
-            "server_error",
-            error_description=(
-                "Cookie auth is not enabled for this deployment "
-                "(config['session']['cookies']['auth'])"
-            ),
+    try:
+        if login is not None:
+            on_commit = login.on_commit
+            response = cast(
+                Response,
+                login.login(
+                    user,
+                    response=Response.redirect(next_url),
+                    login_method=auth_request.provider_id,
+                ),
+            )
+        elif not context.cookie_auth_enabled:
+            on_commit = (
+                run_now if session_storage is None else session_storage.on_commit
+            )
+            response = Response.error(
+                "server_error",
+                error_description=(
+                    "Cookie auth is not enabled for this deployment "
+                    "(config['session']['cookies']['auth'])"
+                ),
+            )
+        else:
+            # The context refuses cookie auth without a session storage.
+            assert session_storage is not None
+            on_commit = session_storage.on_commit
+            response = cast(
+                Response,
+                login_with_session(
+                    str(user.id),
+                    response=Response.redirect(next_url),
+                    hooks=context.hooks,
+                    session_storage=session_storage,
+                    session_config=context.session_config,
+                    # resolve_user_for_sign_in has just checked this user.
+                    check_user=None,
+                    metadata=request_metadata(request, context.session_config),
+                    login_method=auth_request.provider_id,
+                    mfa=context.mfa,
+                ),
+            )
+    except SecondFactorRequired as required:
+        # The provider identity is verified and the account committed;
+        # the session waits for the second factor.
+        response = browser_challenge(
+            request, context, required, kind="browser", data={"next_url": next_url}
         )
-        return (
-            response,
-            run_now if session_storage is None else session_storage.on_commit,
-        )
+        context.hooks.run_after("oauth.callback", after_event)
+        return response
+    except CrossAuthException as e:
+        return _flow_exception(auth_request, e)
 
-    if session_storage is None:
-        raise RuntimeError("Session flow not configured for this deployment")
-
-    response = login_with_session(
-        str(user.id),
-        response=Response.redirect(next_url),
-        hooks=context.hooks,
-        session_storage=session_storage,
-        session_config=context.session_config,
-        # resolve_user_for_sign_in has just checked this user.
-        check_user=None,
-        metadata=request_metadata(request, context.session_config),
-        login_method=auth_request.provider_id,
-    )
-    return cast(Response, response), session_storage.on_commit
+    on_commit(lambda: context.hooks.run_after("oauth.callback", after_event))
+    return response
 
 
 def _complete_token(
-    auth_request: AuthRequest, user: User, context: Context
-) -> tuple[str, Response]:
+    auth_request: AuthRequest,
+    user: User,
+    context: Context,
+    request: HTTPRequest,
+    after_event: AfterOAuthCallbackEvent,
+) -> Response:
     assert auth_request.client_id is not None
     assert auth_request.client_redirect_uri is not None
     assert auth_request.client_code_challenge is not None
     assert auth_request.client_code_challenge_method is not None
 
-    code = secrets.token_urlsafe(32)
+    if context.mfa is not None:
+        try:
+            context.mfa.check_sign_in(str(user.id), auth_request.provider_id)
+        except SecondFactorRequired as required:
+            context.hooks.run_after("oauth.callback", after_event)
+            return browser_challenge(
+                request,
+                context,
+                required,
+                kind="authorization_code",
+                data={
+                    "client_id": auth_request.client_id,
+                    "redirect_uri": auth_request.client_redirect_uri,
+                    "state": auth_request.client_state,
+                    "code_challenge": auth_request.client_code_challenge,
+                    "code_challenge_method": auth_request.client_code_challenge_method,
+                },
+            )
+        except CrossAuthException as e:
+            return _flow_exception(auth_request, e)
 
-    grant_data = AuthorizationCodeGrantData(
+    code = store_authorization_code(
+        context.secondary_storage,
         user_id=str(user.id),
-        expires_at=datetime.now(tz=timezone.utc) + _AUTH_CODE_TTL,
         client_id=auth_request.client_id,
         redirect_uri=auth_request.client_redirect_uri,
         code_challenge=auth_request.client_code_challenge,
@@ -1023,20 +997,25 @@ def _complete_token(
         login_method=auth_request.provider_id,
     )
 
-    context.secondary_storage.set(
-        _AUTH_CODE_KEY.format(code=code),
-        grant_data.model_dump_json(),
-        ttl=int(_AUTH_CODE_TTL.total_seconds()),
-    )
-
-    query_params: dict[str, str] = {"code": code}
+    query_params = {"code": code}
     if auth_request.client_state:
         query_params["state"] = auth_request.client_state
-
-    return code, Response.redirect(
-        auth_request.client_redirect_uri,
-        query_params=query_params,
+    response = Response.redirect(
+        auth_request.client_redirect_uri, query_params=query_params
     )
+
+    # The caller checked that account changes are committed, and secondary
+    # storage has no transactions, so the code is already durable.
+    context.hooks.run_after(
+        "oauth.callback",
+        replace(
+            after_event,
+            authorization_code=code,
+            redirect_uri=auth_request.client_redirect_uri,
+            client_state=auth_request.client_state,
+        ),
+    )
+    return response
 
 
 def _complete_link(
@@ -1090,15 +1069,11 @@ def start_link_flow(
     Body: InitiateLinkRequest (JSON). Returns 200 with authorization URL.
     """
     try:
-        user = context.get_user_from_request(request)
+        user = _require_user(
+            request, context, "User must be authenticated to initiate link flow"
+        )
     except CrossAuthException as e:
         return _exception_response(e)
-    if not user:
-        return Response.error(
-            "unauthorized",
-            error_description="User must be authenticated to initiate link flow",
-            status_code=401,
-        )
 
     account_linking = context.config.get("account_linking", {})
     if not account_linking.get("enabled", False):
@@ -1134,11 +1109,7 @@ def start_link_flow(
             ),
         )
     except CrossAuthException as e:
-        return Response.error(
-            e.error,
-            error_description=e.error_description,
-            status_code=e.status_code,
-        )
+        return _exception_response(e)
 
     attempt = begin_authorization(
         provider,
@@ -1185,13 +1156,9 @@ def finalize_link(
 ) -> Response:
     """POST /{provider}/finalize-link — client redeems a link_code."""
     try:
-        user = context.get_user_from_request(request)
+        user = _require_user(request, context, "Not logged in")
     except CrossAuthException as e:
         return _exception_response(e)
-    if not user:
-        return Response.error(
-            "unauthorized", error_description="Not logged in", status_code=401
-        )
 
     try:
         request_data = json.loads(request.body)
@@ -1221,7 +1188,12 @@ def finalize_link(
     try:
         link_data = LinkCodeData.model_validate_json(raw)
     except ValidationError as e:
-        logger.error("Invalid link data", exc_info=e)
+        # Only the error types: the error's own text prints the stored record,
+        # which holds the provider's code and its verifier.
+        logger.error(
+            "Invalid link data: %s",
+            ", ".join(d["type"] for d in e.errors(include_input=False)),
+        )
         return Response.error("server_error", error_description="Invalid link data")
 
     if link_data.provider_id != provider.id:
@@ -1232,7 +1204,7 @@ def finalize_link(
     if link_data.expires_at <= datetime.now(tz=timezone.utc):
         return Response.error("server_error", error_description="Link code has expired")
 
-    if str(user.id) != link_data.user_id:
+    if not _same_id(user.id, link_data.user_id):
         return Response.error(
             "unauthorized",
             error_description="Link code does not belong to current user",
@@ -1270,12 +1242,10 @@ def finalize_link(
     if link_data.expires_at <= datetime.now(tz=timezone.utc):
         return Response.error("server_error", error_description="Link code has expired")
 
-    proxy_redirect_uri = _proxy_redirect_uri(request, context)
-
     try:
         token_response = provider.exchange_code(
             link_data.provider_code,
-            proxy_redirect_uri,
+            _proxy_redirect_uri(request, context),
             link_data.provider_code_verifier,
         )
         user_info = provider.fetch_user_info(
@@ -1289,10 +1259,9 @@ def finalize_link(
         return Response.error(e.error, error_description=e.error_description)
 
     identity_guard = VerifiedIdentityGuard.of(provider, validated, user_info)
-    provider_snapshot = identity_guard.provider
     user_snapshot = UserSnapshot.of(user)
     finalize_event = BeforeOAuthFinalizeLinkEvent(
-        provider=provider_snapshot,
+        provider=identity_guard.provider,
         request=request,
         user=user_snapshot,
         allow_login=allow_login,
@@ -1305,11 +1274,7 @@ def finalize_link(
             finalize_event,
         )
     except CrossAuthException as e:
-        return Response.error(
-            e.error,
-            error_description=e.error_description,
-            status_code=e.status_code,
-        )
+        return _exception_response(e)
 
     if finalize_event.user != user_snapshot:
         raise ValueError("oauth.finalize_link before hooks cannot change the user")
@@ -1325,17 +1290,9 @@ def finalize_link(
 
     try:
         _check_login_link_email(provider, context, validated, user)
-    except CrossAuthException as e:
-        return Response.error(e.error, error_description=e.error_description)
-
-    if allow_login:
-        # A new way to sign in is for users who may sign in.
-        try:
+        if allow_login:
+            # A new way to sign in is for users who may sign in.
             context.check_user_can_authenticate(user)
-        except CrossAuthException as e:
-            return _exception_response(e)
-
-    try:
         resolved_account = attach_social_account(
             provider=provider,
             context=context,
@@ -1345,12 +1302,8 @@ def finalize_link(
             token_response=token_response,
             allow_login=allow_login,
         )
-    except CrossAuthException as exc:
-        return Response.error(
-            exc.error,
-            error_description=exc.error_description,
-            status_code=exc.status_code,
-        )
+    except CrossAuthException as e:
+        return _exception_response(e)
 
     after_event = AfterOAuthFinalizeLinkEvent(
         provider=provider,

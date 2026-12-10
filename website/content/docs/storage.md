@@ -494,6 +494,7 @@ class SecondaryStorage(Protocol):
     def get(self, key: str) -> str | None: ...
     def delete(self, key: str): ...
     def pop(self, key: str) -> str | None: ...
+    def increment(self, key: str, ttl: int) -> int: ...
 ```
 
 **Implementations must honor `ttl`** (seconds until expiry). The callback checks
@@ -504,6 +505,15 @@ tokens are single use because only one `pop` of a key returns its value.
 `RedisStorage` enforces it natively via Redis `EX`; a hand-rolled in-memory
 store must track and check expiry itself. The example app's
 `MemorySecondaryStorage` (`examples/fastapi/main.py`) shows the pattern.
+
+**`pop` and `increment` must be atomic.** `pop` returns a value to one caller
+only. `increment` adds one to a counter and returns the new count; a missing or
+expired counter starts at 1 and expires `ttl` seconds later, and counting does
+not extend it. Two requests that count at the same moment must get different
+counts: two-factor authentication uses it to limit
+[reauthentication attempts](/docs/two-factor#turning-2fa-on-and-off), and the
+expiry is what ends the lockout. `RedisStorage` runs `INCR` and the first
+`EXPIRE` in one script, which also works on Redis Cluster.
 
 ### Connection ownership and migration
 
@@ -896,6 +906,7 @@ class SessionRecord(Protocol):
     user_agent: str | None
     ip: str | None
     login_method: str | None
+    mfa_method: str | None
 
     @property
     def status(self) -> Literal["active", "expired", "revoked"]: ...
@@ -921,6 +932,7 @@ class SessionStorage(Protocol):
         ip: str | None = None,
         last_active_at: AwareDatetime | None = None,
         login_method: str | None = None,
+        mfa_method: str | None = None,
     ) -> SessionRecord: ...
 
     def get(self, *, token_hash: str, now: AwareDatetime) -> SessionRecord | None: ...
@@ -936,7 +948,10 @@ Both storage protocols use `on_commit` as described in
 [Commit callbacks](#commit-callbacks).
 
 Cross-Auth always passes `login_method` to `create`; store it and return it on
-the record (see [Login method](/docs/session-authentication#login-method)).
+the record (see [Login method](/docs/session-authentication#login-method)). It
+passes `mfa_method` only when the sign-in passed a second factor (see
+[two-factor authentication](/docs/two-factor)): store that too, and return
+`None` on the record of a sign-in that needed none.
 
 `refresh` must atomically update only a session whose `revoked_at` is null and
 whose current `expires_at` is at or after the supplied `updated_at`. This

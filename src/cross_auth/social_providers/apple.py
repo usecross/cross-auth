@@ -177,7 +177,6 @@ class AppleProvider(OIDCProvider):
             request=request,
             provider_data=provider_data,
         )
-        params["scope"] = "name email"
         params["response_mode"] = "form_post"
 
         if code_challenge:

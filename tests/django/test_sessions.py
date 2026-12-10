@@ -1323,9 +1323,7 @@ class TestBearerTokens:
         assert response.json() == {"revoked": False}
         assert csrf_post(laptop, "/sessions/").json() == {"revoked": 0}
         assert status_of(theirs) == "active"
-        assert signals.events == [] or "session_revoked" not in [
-            name for name, _ in signals.events
-        ]
+        assert "session_revoked" not in [name for name, _ in signals.events]
 
     def test_revoking_the_other_sessions_revokes_tokens_too(
         self, google: FakeGoogle

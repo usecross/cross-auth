@@ -3,7 +3,7 @@ from __future__ import annotations
 import copy
 import logging
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -12,15 +12,21 @@ from typing import Any, ClassVar, Generic, Self, TypeVar, overload
 try:
     from sqlalchemy import (
         BigInteger,
+        Column,
+        ColumnElement,
         SmallInteger,
         and_,
         case,
+        delete,
+        func,
         inspect,
         or_,
+        true,
         update,
     )
     from sqlalchemy.engine import Connection
     from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+    from sqlalchemy.orm import class_mapper
     from sqlalchemy.orm.attributes import set_committed_value
     from sqlmodel import Session, SQLModel, col, select
     from sqlmodel.sql.expression import SelectOfScalar
@@ -43,10 +49,23 @@ from cross_auth._storage import (
 from cross_auth.exceptions import CrossAuthException, InvalidCursorError
 from cross_auth.storage._cursor import decode_cursor, encode_cursor
 from cross_auth.storage._sqlmodel_models import (
+    SQLModelMFAFactor,
+    SQLModelRecoveryCode,
     SQLModelSession,
     SQLModelSocialAccount,
     SQLModelUser,
 )
+
+__all__ = [
+    "SQLModelAccountsStorage",
+    "SQLModelMFAFactor",
+    "SQLModelMFAStorage",
+    "SQLModelRecoveryCode",
+    "SQLModelSession",
+    "SQLModelSessionStorage",
+    "SQLModelSocialAccount",
+    "SQLModelUser",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +73,8 @@ SessionModelT = TypeVar("SessionModelT", bound=SQLModelSession)
 UserModelT = TypeVar("UserModelT", bound=SQLModelUser)
 SocialAccountModelT = TypeVar("SocialAccountModelT", bound=SQLModelSocialAccount)
 RecordT = TypeVar("RecordT", bound=SQLModel)
+MFAFactorModelT = TypeVar("MFAFactorModelT", bound=SQLModelMFAFactor)
+RecoveryCodeModelT = TypeVar("RecoveryCodeModelT", bound=SQLModelRecoveryCode)
 
 _ORDER_FIELDS: dict[SessionListOrder, tuple[str, bool]] = {
     # order_by -> (attribute name, descending?)
@@ -99,11 +120,16 @@ _NO_MATCH = object()
 
 
 def _construct_record(model: type[RecordT], **values: object) -> RecordT:
-    """Construct a concrete model with application-defined fields from hooks."""
+    """Construct a concrete model from values the type checker cannot match.
+
+    The bases declare ``id`` and ``user_id`` for typing only, so a checked
+    call would demand an ``id`` the application's table generates, and hooks
+    add fields that only the concrete model declares.
+    """
     return model(**values)
 
 
-def _column(model: type[SQLModel], field: str) -> Any:
+def _column(model: type[SQLModel], field: str) -> Column[Any] | None:
     # Resolve by the mapped attribute name, not ``__table__.columns`` — that
     # collection is keyed by the database column name, which diverges from the
     # attribute when a column is renamed via ``sa_column``. The mapper's column
@@ -141,7 +167,7 @@ def _bind_datetime(
     return value
 
 
-def _int_column_range(column_type: Any) -> tuple[int, int]:
+def _int_column_range(column_type: object) -> tuple[int, int]:
     """Signed integer range representable by an int-typed column.
 
     BigInteger and SmallInteger both subclass Integer, so they must be
@@ -262,7 +288,7 @@ class _SQLModelStorageBase:
         callback()
 
     @contextmanager
-    def _open_session(self) -> Iterator[Session]:
+    def _open_session(self) -> Generator[Session, None, None]:
         session = self.session_factory()
         # Each operation must own its transaction so that it has committed when
         # it returns and on_commit can run after hooks immediately. A session
@@ -387,6 +413,17 @@ class SQLModelSessionStorage(_SQLModelStorageBase, Generic[SessionModelT]):
     def _models(self) -> tuple[type[SQLModel], ...]:
         return (self.SessionModel,)
 
+    def _active_at(
+        self, at: datetime
+    ) -> tuple[ColumnElement[bool], ColumnElement[bool]]:
+        model = self.SessionModel
+        return (
+            col(model.revoked_at).is_(None),
+            # A session is active up to and including the expiry instant,
+            # matching cross_auth.session_status.
+            col(model.expires_at) >= _bind_datetime(model, "expires_at", at),
+        )
+
     def create(
         self,
         *,
@@ -401,6 +438,7 @@ class SQLModelSessionStorage(_SQLModelStorageBase, Generic[SessionModelT]):
         ip: str | None = None,
         last_active_at: datetime | None = None,
         login_method: str | None = None,
+        mfa_method: str | None = None,
     ) -> SessionModelT:
         model = self.SessionModel
         coerced_user_id = _coerce_id(model, "user_id", user_id)
@@ -417,6 +455,7 @@ class SQLModelSessionStorage(_SQLModelStorageBase, Generic[SessionModelT]):
             ip=ip,
             last_active_at=_bind_datetime(model, "last_active_at", last_active_at),
             login_method=login_method,
+            mfa_method=mfa_method,
         )
         with self._open_session() as session:
             session.add(record)
@@ -426,14 +465,9 @@ class SQLModelSessionStorage(_SQLModelStorageBase, Generic[SessionModelT]):
     def get(self, *, token_hash: str, now: datetime) -> SessionModelT | None:
         model = self.SessionModel
 
-        now_bound = _bind_datetime(model, "expires_at", now)
         with self._open_session() as session:
             statement = select(model).where(
-                col(model.token_hash) == token_hash,
-                col(model.revoked_at) == None,  # noqa: E711
-                # A session is active up to and including the expiry instant,
-                # matching cross_auth.session_status.
-                col(model.expires_at) >= now_bound,
+                col(model.token_hash) == token_hash, *self._active_at(now)
             )
             record = session.exec(statement).first()
         return _prepare_session_record(record)
@@ -480,15 +514,12 @@ class SQLModelSessionStorage(_SQLModelStorageBase, Generic[SessionModelT]):
             statement = select(model).where(col(model.user_id) == user_id)
 
             if status == "revoked":
-                statement = statement.where(col(model.revoked_at) != None)  # noqa: E711
+                statement = statement.where(col(model.revoked_at).is_not(None))
             elif status == "active":
-                statement = statement.where(
-                    col(model.revoked_at) == None,  # noqa: E711
-                    col(model.expires_at) >= now_bound,
-                )
+                statement = statement.where(*self._active_at(now))
             elif status == "expired":
                 statement = statement.where(
-                    col(model.revoked_at) == None,  # noqa: E711
+                    col(model.revoked_at).is_(None),
                     col(model.expires_at) < now_bound,
                 )
 
@@ -531,7 +562,7 @@ class SQLModelSessionStorage(_SQLModelStorageBase, Generic[SessionModelT]):
         has_more = len(rows) > limit
         records = [_prepare_session_record(record) for record in rows[:limit]]
         next_cursor = None
-        if has_more and records:
+        if has_more:
             last = records[-1]
             order_value = {
                 "updated_at": last.updated_at,
@@ -555,8 +586,9 @@ class SQLModelSessionStorage(_SQLModelStorageBase, Generic[SessionModelT]):
         session_id = _coerce_id(model, "id", session_id)
         if session_id is _NO_MATCH:
             return None
+        updated_at_bound = _bind_datetime(model, "updated_at", updated_at)
         values: dict[str, object] = {
-            "updated_at": _bind_datetime(model, "updated_at", updated_at),
+            "updated_at": updated_at_bound,
             "expires_at": _bind_datetime(model, "expires_at", expires_at),
         }
         if last_active_at is not None:
@@ -564,16 +596,11 @@ class SQLModelSessionStorage(_SQLModelStorageBase, Generic[SessionModelT]):
             proposed = _bind_datetime(model, "last_active_at", last_active_at)
             # Keep a later use that another request recorded meanwhile.
             values["last_active_at"] = case(
-                (or_(stored == None, stored < proposed), proposed),  # noqa: E711
+                (or_(stored.is_(None), stored < proposed), proposed),
                 else_=stored,
             )
 
-        active = (
-            col(model.id) == session_id,
-            col(model.revoked_at) == None,  # noqa: E711
-            col(model.expires_at) >= _bind_datetime(model, "expires_at", updated_at),
-        )
-        updated_at_bound = _bind_datetime(model, "updated_at", updated_at)
+        active = (col(model.id) == session_id, *self._active_at(updated_at))
         with self._open_session() as session:
             statement = (
                 update(model)
@@ -616,13 +643,11 @@ class SQLModelSessionStorage(_SQLModelStorageBase, Generic[SessionModelT]):
             update(model)
             .where(
                 col(model.id) == session_id,
-                col(model.revoked_at) == None,  # noqa: E711
-                col(model.expires_at)
-                >= _bind_datetime(model, "expires_at", last_active_at),
+                *self._active_at(last_active_at),
                 # Once per interval: when concurrent requests use the session,
                 # the first to commit records the use.
                 or_(
-                    col(model.last_active_at) == None,  # noqa: E711
+                    col(model.last_active_at).is_(None),
                     col(model.last_active_at)
                     <= _bind_datetime(model, "last_active_at", since),
                 ),
@@ -656,13 +681,11 @@ class SQLModelSessionStorage(_SQLModelStorageBase, Generic[SessionModelT]):
                     col(model.id) == session_id,
                     # Don't shift the audit timestamp of an already-revoked
                     # session, and leave an expired one expired.
-                    col(model.revoked_at) == None,  # noqa: E711
-                    col(model.expires_at)
-                    >= _bind_datetime(model, "expires_at", revoked_at),
+                    *self._active_at(revoked_at),
                 )
                 .values(revoked_at=_bind_datetime(model, "revoked_at", revoked_at))
             )
-            result = session.exec(statement)  # type: ignore[call-overload]
+            result = session.exec(statement)
             session.commit()
             return result.rowcount > 0
 
@@ -681,12 +704,7 @@ class SQLModelSessionStorage(_SQLModelStorageBase, Generic[SessionModelT]):
         with self._open_session() as session:
             statement = (
                 update(model)
-                .where(
-                    col(model.user_id) == user_id,
-                    col(model.revoked_at) == None,  # noqa: E711
-                    col(model.expires_at)
-                    >= _bind_datetime(model, "expires_at", revoked_at),
-                )
+                .where(col(model.user_id) == user_id, *self._active_at(revoked_at))
                 .values(revoked_at=_bind_datetime(model, "revoked_at", revoked_at))
             )
             if except_session_id is not None:
@@ -694,7 +712,7 @@ class SQLModelSessionStorage(_SQLModelStorageBase, Generic[SessionModelT]):
                 # An id that can't match any row excludes nothing.
                 if except_session_id is not _NO_MATCH:
                     statement = statement.where(col(model.id) != except_session_id)
-            result = session.exec(statement)  # type: ignore[call-overload]
+            result = session.exec(statement)
             session.commit()
             return result.rowcount
 
@@ -720,8 +738,8 @@ class SQLModelAccountsStorage(
 
     Map app-specific user columns with the typed ``user.create`` hook's
     ``extra_fields``. For the rare case where related rows must join the same
-    transaction, override ``build_user``,
-    call ``super()``, add the related rows, and return the user::
+    transaction, override ``build_user``, call ``super()``, add the related
+    rows, and return the user::
 
         class AccountsStore(SQLModelAccountsStorage[User, SocialAccount]):
             UserModel = User
@@ -736,14 +754,16 @@ class SQLModelAccountsStorage(
     ``social_account.update`` hooks for lifecycle policy, side effects, and
     mapping provider-specific values onto extra columns. Override the query
     extension methods for behaviour such as tenant scoping.
-    ``filter_social_account_query`` is applied to reads
-    and writes alike. Go through ``list_social_accounts`` for account reads;
-    relationship loading remains application-configured. Model attributes and
-    writable fields are validated at construction; database constraints are not
-    inspected.
-    Required database uniqueness constraints define whether identities
-    are exclusive or allow shared connections. Creation translates ownership
-    conflicts on PostgreSQL and SQLite; unrelated integrity errors propagate.
+    ``filter_social_account_query`` is applied to reads and writes alike. Go
+    through ``list_social_accounts`` for account reads; relationship loading
+    remains application-configured. Model attributes and writable fields are
+    validated at construction; database constraints are not inspected.
+    Required database uniqueness constraints define whether identities are
+    exclusive or allow shared connections. When ``create_social_account``
+    hits an integrity error and the same user already holds the identity, it
+    returns the existing row unchanged, or raises ``account_already_linked``
+    if the call would enable login on it. Any other integrity error
+    propagates.
     """
 
     UserModel: type[UserModelT]
@@ -795,7 +815,7 @@ class SQLModelAccountsStorage(
         return bound
 
     @contextmanager
-    def _open_read_session(self) -> Iterator[Session]:
+    def _open_read_session(self) -> Generator[Session, None, None]:
         if self._read_session is not None:
             yield self._read_session
             return
@@ -838,11 +858,9 @@ class SQLModelAccountsStorage(
                 f"settable through it, so these values would be silently lost."
             )
 
-    def _find_user(self, *where: Any) -> UserModelT | None:
+    def _user_by_id(self, user_id: object) -> SelectOfScalar[UserModelT]:
         model = self.UserModel
-        with self._open_read_session() as session:
-            statement = self.filter_user_query(select(model).where(*where))
-            return session.exec(statement).first()
+        return self.filter_user_query(select(model).where(col(model.id) == user_id))
 
     def find_user_by_email(self, email: str) -> UserModelT | None:
         """Return the user with this email, or None.
@@ -871,7 +889,8 @@ class SQLModelAccountsStorage(
         id = _coerce_id(self.UserModel, "id", id)
         if id is _NO_MATCH:
             return None
-        return self._find_user(col(self.UserModel.id) == id)
+        with self._open_read_session() as session:
+            return session.exec(self._user_by_id(id)).first()
 
     def replace_password_hash(
         self, user_id: object, *, old_hash: str, new_hash: str
@@ -879,27 +898,23 @@ class SQLModelAccountsStorage(
         """Store ``new_hash`` if the user's hash is still ``old_hash``.
 
         This makes the storage a ``PasswordHashStorage``, so ``authenticate``
-        and the password grant store the upgraded hash of an outdated one. It is
-        one conditional
-        ``UPDATE``: a password changed since ``old_hash`` was read keeps its
-        hash. Like ``set_password`` this applies ``filter_user_query``, so a
-        user it hides is not updated. The user's ``onupdate`` columns, such as
-        an ``updated_at`` timestamp, keep their values: the password is the
-        same.
+        and the password grant store the upgraded hash of an outdated one. It
+        is one conditional ``UPDATE``: a password changed since ``old_hash``
+        was read keeps its hash. Like ``set_password`` this applies
+        ``filter_user_query``, so a user it hides is not updated. The user's
+        ``onupdate`` columns, such as an ``updated_at`` timestamp, keep their
+        values: the password is the same.
         """
         model = self.UserModel
         user_id = _coerce_id(model, "id", user_id)
         if user_id is _NO_MATCH:
             return False
 
-        eligible_user_ids = self.filter_user_query(
-            select(model).where(col(model.id) == user_id)
-        ).with_only_columns(col(model.id))
-        # The password is the same, so the user's onupdate columns keep their
-        # values: each is set to itself.
+        eligible_user_ids = self._user_by_id(user_id).with_only_columns(col(model.id))
+        # Setting an onupdate column to itself keeps its value.
         preserved = {
             attribute.key: attribute.columns[0]
-            for attribute in inspect(model).column_attrs
+            for attribute in class_mapper(model).column_attrs
             if attribute.columns[0].onupdate is not None
             and attribute.key != "hashed_password"
         }
@@ -914,7 +929,7 @@ class SQLModelAccountsStorage(
             .execution_options(synchronize_session=False)
         )
         with self._open_session() as session:
-            result = session.exec(statement)  # type: ignore[call-overload]
+            result = session.exec(statement)
             session.commit()
         return result.rowcount == 1
 
@@ -936,9 +951,7 @@ class SQLModelAccountsStorage(
         if user_id is _NO_MATCH:
             return None
         hashed_password = password_hasher.hash(password)
-        statement = self.filter_user_query(
-            select(model).where(col(model.id) == user_id)
-        )
+        statement = self._user_by_id(user_id)
         with self._open_session() as session:
             user = session.exec(statement).one_or_none()
             if user is None:
@@ -1037,7 +1050,9 @@ class SQLModelAccountsStorage(
 
         return new_user, _prepare_social_account(account)
 
-    def _find_social_account(self, *where: Any) -> SocialAccountModelT | None:
+    def _find_social_account(
+        self, *where: ColumnElement[bool]
+    ) -> SocialAccountModelT | None:
         model = self.SocialAccountModel
         with self._open_session() as session:
             statement = self.filter_social_account_query(select(model).where(*where))
@@ -1164,10 +1179,9 @@ class SQLModelAccountsStorage(
         return _prepare_social_account(row)
 
     def _build_social_account(self, data: SocialAccountCreate) -> SocialAccountModelT:
-        values: dict[str, object] = {key: value for key, value in data.items()}
-        values.pop("user_info")
+        values: dict[str, object] = dict(data)
         extra_fields = data["extra_fields"]
-        values.pop("extra_fields")
+        del values["user_info"], values["extra_fields"]
         owner_id = _coerce_id(self.SocialAccountModel, "user_id", data["user_id"])
         if owner_id is not _NO_MATCH:
             values["user_id"] = owner_id
@@ -1246,8 +1260,9 @@ class SQLModelAccountsStorage(
         if user_id is _NO_MATCH or account_id is _NO_MATCH:
             return "not_found"
 
-        user_table = inspect(self.UserModel).local_table
-        user_id_column = _column(self.UserModel, "id")
+        user_mapper = class_mapper(self.UserModel)
+        user_table = user_mapper.local_table
+        user_id_column = user_mapper.columns["id"]
         preserved = {
             column: column
             for column in user_table.columns
@@ -1256,22 +1271,18 @@ class SQLModelAccountsStorage(
         with self._open_session() as session:
             # This must be the first statement: SQLite cannot safely upgrade
             # a stale read transaction after another removal has committed.
-            eligible_user_ids = self.filter_user_query(
-                select(self.UserModel).where(user_id_column == user_id)
-            ).with_only_columns(user_id_column)
+            eligible_user_ids = self._user_by_id(user_id).with_only_columns(
+                user_id_column
+            )
             reserved = session.connection().execute(
-                update(user_table)
+                update(self.UserModel)
                 .where(user_id_column.in_(eligible_user_ids))
                 .values(preserved)
             )
             if reserved.rowcount == 0:
                 return "not_found"
 
-            user = session.exec(
-                self.filter_user_query(
-                    select(self.UserModel).where(user_id_column == user_id)
-                )
-            ).one_or_none()
+            user = session.exec(self._user_by_id(user_id)).one_or_none()
             if user is None:
                 return "not_found"
 
@@ -1296,7 +1307,7 @@ class SQLModelAccountsStorage(
                         select(model).where(
                             col(model.user_id) == account_user_id,
                             col(model.id) != account_id,
-                            col(model.is_login_method) == True,  # noqa: E712
+                            col(model.is_login_method) == true(),
                         )
                     ).limit(1)
                 ).first()
@@ -1458,3 +1469,361 @@ class SQLModelAccountsStorage(
         filtered reads must go through ``list_social_accounts``.
         """
         return statement
+
+
+def _python_type(model: type[SQLModel], field: str) -> type | None:
+    try:
+        return class_mapper(model, configure=False).columns[field].type.python_type
+    except NotImplementedError:
+        return None
+
+
+def _prepare_factor(record: MFAFactorModelT) -> MFAFactorModelT:
+    times = {
+        "created_at": record.created_at,
+        "last_used_at": record.last_used_at,
+        "locked_until": record.locked_until,
+    }
+    for field, value in times.items():
+        if value is not None and value.tzinfo is None:
+            set_committed_value(record, field, value.replace(tzinfo=timezone.utc))
+    return record
+
+
+class SQLModelMFAStorage(
+    _SQLModelStorageBase, Generic[MFAFactorModelT, RecoveryCodeModelT]
+):
+    """Implements ``cross_auth.MFAStorage`` for two SQLModel tables.
+
+    Subclass ``SQLModelMFAFactor`` and ``SQLModelRecoveryCode`` for your
+    tables, giving each an ``id`` and a ``user_id``, and the factor a JSON
+    ``data`` column. The factor's ``user_id`` must be a foreign key to your
+    user table::
+
+        class MFAFactor(SQLModelMFAFactor, table=True):
+            id: int | None = Field(default=None, primary_key=True)
+            user_id: int = Field(foreign_key="user.id", index=True)
+            data: dict = Field(default_factory=dict, sa_column=Column(JSON))
+
+        store = SQLModelMFAStorage(
+            MFAFactor, RecoveryCode, session_factory=lambda: Session(engine)
+        )
+
+    Every operation commits before it returns. Adding and deleting factors
+    and replacing recovery codes first lock the user row that the factor
+    table's ``user_id`` foreign key points to, so they run one at a time per
+    user. That row exists before any factor does, so the user's first factor
+    is serialized too.
+    """
+
+    FactorModel: type[MFAFactorModelT]
+    RecoveryCodeModel: type[RecoveryCodeModelT]
+
+    def __init__(
+        self,
+        factor_model: type[MFAFactorModelT],
+        recovery_code_model: type[RecoveryCodeModelT],
+        *,
+        session_factory: Callable[[], Session],
+    ):
+        self.FactorModel = factor_model
+        self.RecoveryCodeModel = recovery_code_model
+        super().__init__(session_factory=session_factory)
+        _validate_model(
+            factor_model, SQLModelMFAFactor, columns=("id", "user_id", "data")
+        )
+        _validate_model(
+            recovery_code_model, SQLModelRecoveryCode, columns=("id", "user_id")
+        )
+        if _python_type(factor_model, "user_id") != _python_type(
+            recovery_code_model, "user_id"
+        ):
+            raise TypeError(
+                f"{recovery_code_model.__name__}.user_id must have the type of "
+                f"{factor_model.__name__}.user_id: both hold the same user IDs"
+            )
+        user_id_column = class_mapper(factor_model, configure=False).columns["user_id"]
+        if not user_id_column.foreign_keys:
+            raise TypeError(
+                f"{factor_model.__name__}.user_id must be a foreign key to the "
+                "user table: SQLModelMFAStorage locks that row so a user's "
+                "factor and recovery-code changes run one at a time"
+            )
+
+    def _models(self) -> tuple[type[SQLModel], ...]:
+        return (self.FactorModel, self.RecoveryCodeModel)
+
+    def _lock_user(self, session: Session, user_id: object) -> None:
+        """Hold the user's lock until the session commits.
+
+        A no-op update, as the first statement: PostgreSQL keeps the row lock
+        until commit, and SQLite takes its write lock before anything is read.
+        It updates the row the factor table's ``user_id`` foreign key points
+        to, keeping onupdate columns as they are.
+        """
+        # One transaction for both tables, on the factor table's bind: a
+        # session may bind each model without a default bind.
+        factor_bind = session.get_bind(mapper=inspect(self.FactorModel))
+        if session.get_bind(mapper=inspect(self.RecoveryCodeModel)) is not factor_bind:
+            raise RuntimeError(
+                f"{type(self).__name__} needs {self.FactorModel.__name__} and "
+                f"{self.RecoveryCodeModel.__name__} in one database, so a "
+                "factor and its recovery codes commit together"
+            )
+        user_id_column = class_mapper(self.FactorModel, configure=False).columns[
+            "user_id"
+        ]
+        key = next(iter(user_id_column.foreign_keys)).column
+        session.connection(
+            bind_arguments={"mapper": inspect(self.FactorModel)}
+        ).execute(
+            update(key.table)
+            .where(key == user_id)
+            .values(
+                {
+                    column: column
+                    for column in key.table.columns
+                    if column.onupdate is not None or column is key
+                }
+            )
+        )
+
+    def list_factors(self, user_id: object) -> list[MFAFactorModelT]:
+        model = self.FactorModel
+        user_id = _coerce_id(model, "user_id", user_id)
+        if user_id is _NO_MATCH:
+            return []
+        with self._open_session() as session:
+            rows = session.exec(
+                select(model)
+                .where(col(model.user_id) == user_id)
+                .order_by(col(model.created_at), col(model.id))
+            ).all()
+        return [_prepare_factor(row) for row in rows]
+
+    def create_factor(
+        self,
+        *,
+        user_id: object,
+        type: str,
+        name: str | None,
+        data: Mapping[str, Any],
+        created_at: datetime,
+        last_used_step: int | None = None,
+        recovery_code_hashes: Sequence[str] = (),
+    ) -> tuple[MFAFactorModelT, bool]:
+        model = self.FactorModel
+        coerced = _coerce_id(model, "user_id", user_id)
+        record = _construct_record(
+            model,
+            user_id=user_id if coerced is _NO_MATCH else coerced,
+            type=type,
+            name=name,
+            data=dict(data),
+            created_at=_bind_datetime(model, "created_at", created_at),
+            last_used_step=last_used_step,
+        )
+        with self._open_session() as session:
+            self._lock_user(session, record.user_id)
+            # A new factor starts with the user's current lockout state.
+            existing = session.exec(
+                select(model).where(col(model.user_id) == record.user_id).limit(1)
+            ).first()
+            if existing is not None:
+                record.failed_attempts = existing.failed_attempts
+                record.locked_until = existing.locked_until
+            session.add(record)
+            if existing is None:
+                self._store_codes(
+                    session, record.user_id, recovery_code_hashes, created_at
+                )
+            session.commit()
+        return _prepare_factor(record), existing is None
+
+    def delete_factor(self, *, user_id: object, factor_id: object) -> int | None:
+        model = self.FactorModel
+        user_id = _coerce_id(model, "user_id", user_id)
+        factor_id = _coerce_id(model, "id", factor_id)
+        if user_id is _NO_MATCH or factor_id is _NO_MATCH:
+            return None
+        with self._open_session() as session:
+            self._lock_user(session, user_id)
+            row = session.exec(
+                select(model).where(
+                    col(model.id) == factor_id, col(model.user_id) == user_id
+                )
+            ).first()
+            if row is None:
+                return None
+            session.delete(row)
+            session.flush()
+            left = session.exec(
+                select(func.count())
+                .select_from(model)
+                .where(col(model.user_id) == user_id)
+            ).one()
+            if not left:
+                codes = self.RecoveryCodeModel
+                session.exec(delete(codes).where(col(codes.user_id) == user_id))
+            session.commit()
+        return left
+
+    def claim_totp_step(
+        self,
+        factor_id: object,
+        *,
+        step: int,
+        used_at: datetime,
+        data: Mapping[str, Any] | None = None,
+    ) -> bool:
+        model = self.FactorModel
+        factor_id = _coerce_id(model, "id", factor_id)
+        if factor_id is _NO_MATCH:
+            return False
+        values: dict[str, object] = {
+            "last_used_step": step,
+            "last_used_at": _bind_datetime(model, "last_used_at", used_at),
+        }
+        if data is not None:
+            values["data"] = dict(data)
+        with self._open_session() as session:
+            result = session.exec(
+                update(model)
+                .where(
+                    col(model.id) == factor_id,
+                    or_(
+                        col(model.last_used_step).is_(None),
+                        col(model.last_used_step) < step,
+                    ),
+                )
+                .values(**values)
+            )
+            session.commit()
+        return result.rowcount > 0
+
+    def record_failure(self, user_id: object) -> int:
+        model = self.FactorModel
+        user_id = _coerce_id(model, "user_id", user_id)
+        if user_id is _NO_MATCH:
+            return 0
+        with self._open_session() as session:
+            self._lock_user(session, user_id)
+            session.exec(
+                update(model)
+                .where(col(model.user_id) == user_id)
+                .values(failed_attempts=col(model.failed_attempts) + 1)
+            )
+            # Read in the same transaction: once it commits, a concurrent
+            # reset could make this report a count it did not produce.
+            count = session.exec(
+                select(col(model.failed_attempts))
+                .where(col(model.user_id) == user_id)
+                .limit(1)
+            ).first()
+            session.commit()
+        return count or 0
+
+    def lock(self, user_id: object, *, until: datetime) -> None:
+        model = self.FactorModel
+        user_id = _coerce_id(model, "user_id", user_id)
+        if user_id is _NO_MATCH:
+            return
+        with self._open_session() as session:
+            # Under the user lock, as create_factor copies this state.
+            self._lock_user(session, user_id)
+            session.exec(
+                update(model)
+                .where(col(model.user_id) == user_id)
+                .values(
+                    failed_attempts=0,
+                    locked_until=_bind_datetime(model, "locked_until", until),
+                )
+            )
+            session.commit()
+
+    def reset_failures(self, user_id: object) -> None:
+        model = self.FactorModel
+        user_id = _coerce_id(model, "user_id", user_id)
+        if user_id is _NO_MATCH:
+            return
+        with self._open_session() as session:
+            # Under the user lock, as create_factor copies this state.
+            self._lock_user(session, user_id)
+            session.exec(
+                update(model)
+                .where(col(model.user_id) == user_id)
+                .values(failed_attempts=0, locked_until=None)
+            )
+            session.commit()
+
+    def count_recovery_codes(self, user_id: object) -> int:
+        model = self.RecoveryCodeModel
+        user_id = _coerce_id(model, "user_id", user_id)
+        if user_id is _NO_MATCH:
+            return 0
+        with self._open_session() as session:
+            return session.exec(
+                select(func.count())
+                .select_from(model)
+                .where(col(model.user_id) == user_id, col(model.used_at).is_(None))
+            ).one()
+
+    def replace_recovery_codes(
+        self, user_id: object, code_hashes: Sequence[str], *, created_at: datetime
+    ) -> bool:
+        coerced = _coerce_id(self.RecoveryCodeModel, "user_id", user_id)
+        if coerced is _NO_MATCH:
+            return False
+        with self._open_session() as session:
+            self._lock_user(session, coerced)
+            factors = self.FactorModel
+            factor_id = session.exec(
+                select(col(factors.id)).where(col(factors.user_id) == coerced).limit(1)
+            ).first()
+            if factor_id is None:
+                return False
+            self._store_codes(session, coerced, code_hashes, created_at)
+            session.commit()
+        return True
+
+    def _store_codes(
+        self,
+        session: Session,
+        user_id: object,
+        code_hashes: Sequence[str],
+        created_at: datetime,
+    ) -> None:
+        model = self.RecoveryCodeModel
+        # A statement, run now: a deleted object waits for the flush, which
+        # inserts the new rows first, so a table unique on (user_id,
+        # code_hash) would refuse a hash the old batch has too.
+        session.exec(delete(model).where(col(model.user_id) == user_id))
+        for code_hash in code_hashes:
+            session.add(
+                _construct_record(
+                    model,
+                    user_id=user_id,
+                    code_hash=code_hash,
+                    created_at=_bind_datetime(model, "created_at", created_at),
+                )
+            )
+
+    def use_recovery_code(
+        self, user_id: object, code_hash: str, *, used_at: datetime
+    ) -> bool:
+        model = self.RecoveryCodeModel
+        user_id = _coerce_id(model, "user_id", user_id)
+        if user_id is _NO_MATCH:
+            return False
+        with self._open_session() as session:
+            result = session.exec(
+                update(model)
+                .where(
+                    col(model.user_id) == user_id,
+                    col(model.code_hash) == code_hash,
+                    col(model.used_at).is_(None),
+                )
+                .values(used_at=_bind_datetime(model, "used_at", used_at))
+            )
+            session.commit()
+        return result.rowcount > 0

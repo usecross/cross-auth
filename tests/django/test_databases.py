@@ -12,8 +12,8 @@ from django.db import transaction
 from django.db.models import Model
 from django.test import RequestFactory, override_settings
 
+from cross_auth import SocialAccountCreate, User
 from cross_auth._session import create_session, get_session
-from cross_auth._storage import SocialAccountCreate, User
 from cross_auth.django import signals
 from cross_auth.django.models import Session, SocialAccount
 from cross_auth.django.sessions import SessionStore, list_sessions, revoke_session

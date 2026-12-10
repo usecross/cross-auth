@@ -5,8 +5,6 @@ with it, and ``change_password`` hands it to the accounts storage to hash the
 new password. A hash it cannot read does not match, and no route answers 500.
 """
 
-from typing import Any
-
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -24,15 +22,16 @@ from cross_auth.fastapi import CrossAuth
 from cross_auth.router import AuthRouter
 
 from ..conftest import (
+    NEW_PASSWORD,
     TEST_CLIENTS,
     TEST_PASSWORD,
     MemoryAccountsStorage,
     MemorySessionStorage,
+    PasswordAccountsStorage,
     legacy_password_grant,
 )
 from ..conftest import User as MemoryUser
 
-NEW_PASSWORD = "a new password"
 # Cheap parameters: the tests only need real argon2 hashes.
 ARGON2 = PasswordHash((Argon2Hasher(time_cost=1, memory_cost=1024),))
 # An application moving from bcrypt to argon2: new hashes are argon2, and the
@@ -46,24 +45,6 @@ PASSWORD_SERVER = OAuthServer(get_client=TEST_CLIENTS.get, password_grant=True)
 class PasswordChange(BaseModel):
     current_password: str | None = TEST_PASSWORD
     new_password: str = NEW_PASSWORD
-
-
-class PasswordAccountsStorage(MemoryAccountsStorage):
-    """The memory accounts storage, recording the hasher it hashes with."""
-
-    def __init__(self, test_password_hash: str) -> None:
-        super().__init__(test_password_hash)
-        self.hashers: list[PasswordHasher] = []
-
-    def set_password(
-        self, user_id: Any, password: str, *, password_hasher: PasswordHasher
-    ) -> MemoryUser | None:
-        self.hashers.append(password_hasher)
-        user = self.find_user_by_id(user_id)
-        if user is None:
-            return None
-        user.hashed_password = password_hasher.hash(password)
-        return user
 
 
 @pytest.fixture
@@ -85,7 +66,7 @@ def _auth(
 ) -> CrossAuth:
     return CrossAuth(
         providers=[],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         config={"session": {"cookies": {"secure": False}}},

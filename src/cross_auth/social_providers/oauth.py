@@ -4,12 +4,12 @@ from typing import TYPE_CHECKING, Any, ClassVar, NotRequired, TypedDict
 from urllib.parse import urlencode
 
 import httpx
-from cross_web import HTTPRequest
+from cross_web import HTTPRequest, Response
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
-from cross_auth.utils._response import Response
 
 from .._context import Context
+from ..exceptions import CrossAuthException
 from ..models.oauth_token_response import (
     TokenErrorResponse,
     TokenResponse,
@@ -78,11 +78,21 @@ class TokenExchangeParams(TypedDict, total=False):
     code_verifier: str
 
 
-class OAuth2Exception(Exception):
+class OAuth2Exception(CrossAuthException):
+    """A step with the provider failed: its callback, the token exchange, the
+    user info or an ``id_token``.
+
+    Its status is 400, as an OAuth error response's is (RFC 6749, section
+    5.2).
+    """
+
+    error_description: str
+
     def __init__(self, error: str, error_description: str):
-        super().__init__(error_description)
-        self.error = error
-        self.error_description = error_description
+        super().__init__(error, error_description, status_code=400)
+        # str() and repr() show the description, not the error code: it is
+        # what a log line or the traceback of an unhandled one needs.
+        self.args = (error_description,)
 
 
 class OAuth2TimeoutException(OAuth2Exception):
@@ -98,9 +108,11 @@ class CallbackData(BaseModel):
 
 class OAuth2Provider:
     id: ClassVar[str]
-    authorization_endpoint: ClassVar[str]
-    token_endpoint: ClassVar[str]
-    user_info_endpoint: ClassVar[str | None]
+    # Class defaults that a provider instance may override, as
+    # GitHubProvider(token_endpoint=...) does.
+    authorization_endpoint: str
+    token_endpoint: str
+    user_info_endpoint: str | None
     scopes: ClassVar[list[str]]
     supports_pkce: ClassVar[bool]
 
@@ -116,8 +128,6 @@ class OAuth2Provider:
         ),
     ):
         """
-        Initialize the OAuth2 provider.
-
         Args:
             client_id: OAuth2 client ID.
             client_secret: OAuth2 client secret. None for providers that generate
@@ -203,9 +213,9 @@ class OAuth2Provider:
     ) -> dict[str, str]:
         """Build the query-string params sent to the provider's authorization endpoint.
 
-        Override for providers that need different params (e.g., Apple uses
-        response_mode=form_post and space-separated scopes). The incoming
-        `request` is forwarded so overrides can branch on its query params.
+        Override for providers that need different params (e.g., Apple adds
+        response_mode=form_post). The incoming `request` is forwarded so
+        overrides can branch on its query params.
         """
         params: dict[str, str] = {
             "client_id": self.client_id,
@@ -366,11 +376,6 @@ class OAuth2Provider:
     ) -> TokenResponse:
         """Exchange authorization code for tokens.
 
-        Args:
-            code: The authorization code to exchange
-            redirect_uri: The redirect URI used in the authorization request
-            code_verifier: Optional PKCE code verifier
-
         Raises:
             OAuth2Exception: If the token exchange fails
 
@@ -417,7 +422,11 @@ class OAuth2Provider:
 
                 provider_error = token_response.error
                 response.raise_for_status()
-                logger.error("Token exchange failed: %s", token_response.error)
+                logger.error(
+                    "Token exchange failed: %s",
+                    token_response.error,
+                    extra={"oauth_provider": self.id},
+                )
 
                 raise OAuth2Exception(
                     error="server_error",
@@ -567,7 +576,9 @@ class OAuth2Provider:
         email = user_info.get("email")
 
         if not email:
-            logger.error("No email found in user info")
+            logger.error(
+                "No email found in user info", extra={"oauth_provider": self.id}
+            )
             raise OAuth2Exception(
                 error="server_error",
                 error_description="No email found in user info",
@@ -576,7 +587,10 @@ class OAuth2Provider:
         provider_user_id = user_info.get("id")
 
         if not provider_user_id:
-            logger.error("No provider user ID found in user info")
+            logger.error(
+                "No provider user ID found in user info",
+                extra={"oauth_provider": self.id},
+            )
             raise OAuth2Exception(
                 error="server_error",
                 error_description="No provider user ID found in user info",

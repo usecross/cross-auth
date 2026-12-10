@@ -1,6 +1,316 @@
 CHANGELOG
 =========
 
+0.68.0 - 2026-12-10
+-------------------
+
+`reauthenticate` now limits its attempts, and no longer counts toward sign-in's
+lockout.
+
+- **Wrong passwords are limited.** Before, `reauthenticate` checked a password
+  as often as a signed-in session asked; only codes counted toward a lockout.
+  Now passwords and codes (TOTP and recovery codes) each allow
+  `lockout_failures` attempts (default 10) in `lockout_seconds` (default 900),
+  counted from the first. Past that, `reauthenticate` and `POST /reauthenticate`
+  answer `mfa_locked` (429) without checking the proof, and `mfa.verify` reports
+  `reason="locked"`. A correct proof clears only its own count, so the right
+  password does not start the codes over.
+- **Confirming identity cannot lock sign-in.** Before, a wrong code at
+  `reauthenticate` counted toward the lockout that blocks signing in, so a
+  signed-in session could lock its user out of every new sign-in. Those attempts
+  now have their own count. A code is still refused while sign-in is locked.
+
+## Breaking change
+
+`SecondaryStorage` has a new method, which the attempt counts need:
+
+```python
+def increment(self, key: str, ttl: int) -> int: ...
+```
+
+It adds one to a counter and returns the new count, atomically: two requests
+counting at the same moment must get different counts. A missing or expired
+counter starts at 1 and expires `ttl` seconds later; counting does not extend
+it. `RedisStorage` and `DjangoSecondaryStorage` implement it. Add it to your own
+secondary storage before upgrading if you use two-factor authentication; see
+[the storage docs](https://auth.usecross.dev/docs/storage#secondarystorage).
+
+This release was contributed by [@patrick91](https://github.com/patrick91) in [#146](https://github.com/usecross/cross-auth/pull/146)
+
+0.67.0 - 2026-12-10
+-------------------
+
+**Breaking:** this release renames and removes parts of the public API. Update
+your setup before upgrading if you pass `storage=`, `trusted_origins=` or
+`requires_mfa=` to `CrossAuth` or `AuthRouter`, call `verify_mfa`, import hook
+events from `cross_auth`, or import `get_current_user`, `get_current_session`,
+`delete_session` or `hash_password` from the private modules.
+
+## Breaking changes
+
+| Before                                                              | Now                                                     |
+| ------------------------------------------------------------------- | ------------------------------------------------------- |
+| `CrossAuth(storage=...)`                                            | `CrossAuth(secondary_storage=...)`, as `AuthRouter` has |
+| `CrossAuth(trusted_origins=...)`, `AuthRouter(trusted_origins=...)` | Removed. It was deprecated and had no effect            |
+| `CrossAuth(requires_mfa=rule)`, also on `AuthRouter` and `Context`  | `config["mfa"]["requires_mfa"] = rule`                  |
+| `auth.verify_mfa(challenge, ...)`                                   | `auth.complete_mfa_token_login(challenge, ...)`         |
+| `from cross_auth import BeforeLoginEvent` (all 30 hook events)      | `from cross_auth.hooks import BeforeLoginEvent`         |
+| `MFARequired.challenge` is `str \| None`                            | Always a `str`                                          |
+| `MFARequired.revoked_marker`                                        | Removed. It was Cross Auth's own                        |
+| `OAuth2Exception` is an `Exception`                                 | It is a `CrossAuthException` with status 400            |
+| Four private functions in `cross_auth._session` and `_password`     | Removed, see "Removed private functions" below          |
+
+There are no aliases: an old argument raises `TypeError`, and importing a hook
+event from `cross_auth` raises `ImportError`.
+
+`validate_pkce` now has a public home, `from cross_auth import validate_pkce`.
+`OAuth2Provider.intercept_callback` and `finalize_redirect` are annotated with
+`cross_web.Response`, so an override annotated with the private
+`cross_auth.utils._response.Response` fails a type check: import `Response` from
+`cross_web`.
+
+- **`requires_mfa`.** The rule is a key of `config["mfa"]`, next to
+  `require_for_providers`, which it replaces when set. `None` is the same as no
+  key. A value that is not a function raises `ValueError`. Django is unchanged:
+  `CROSS_AUTH["MFA"]["requires_mfa"]` was already there.
+- **`MFARequired`.** Every `MFARequired` that `login`, `issue_session_token` and
+  `sign_in_with_id_token` raise carries its challenge, so drop any
+  `assert required.challenge is not None`. Its constructor now requires
+  `challenge`. Inside Cross Auth, a sign-in that needs a second factor is first
+  a private exception, which is also a `CrossAuthException` with the error
+  `mfa_required` and status 401, so handlers of `CrossAuthException` answer as
+  before. Application code that raises an `MFARequired` of its own inside a
+  sign-in, such as a `login` before hook, no longer has a new challenge stored
+  for it. The password grant on `/token` still stores one, whether a
+  `token_issuer` or a hook raises it. `Context.issue_token`, which stores no
+  challenge, raises the private exception where it raised an `MFARequired`
+  without one.
+- **`OAuth2Exception`.** `except CrossAuthException` now catches a provider
+  failure too, for example an invalid `id_token` in `sign_in_with_id_token`. If
+  you handle both in one `try`, put `except OAuth2Exception` first. The provider
+  callback answers these as before. `str()`, `repr()` and `args` of one still
+  show its description. One raised where Cross Auth handles only
+  `CrossAuthException`, such as in a before hook, is now answered as that hook's
+  refusal instead of propagating.
+- **`verify_mfa`.** Only the method is renamed, to pair with
+  `complete_mfa_login`. The `/mfa/verify` route and its `operation_id` are
+  unchanged.
+
+### Removed private functions
+
+The functions in `cross_auth._session` and `cross_auth._password` are private,
+and the documentation stopped describing them in the previous release. Four that
+nothing in Cross Auth called are removed. Use the `CrossAuth` methods:
+
+| Removed                             | Use                                              |
+| ----------------------------------- | ------------------------------------------------ |
+| `get_current_user(request, ...)`    | `auth.get_current_user(request)`                 |
+| `get_current_session(request, ...)` | `auth.get_current_session(request)`              |
+| `delete_session(...)`               | `auth.logout(...)` or `auth.revoke_session(...)` |
+| `hash_password(password)`           | `auth.password_hasher.hash(password)`            |
+
+`delete_session` took a session token. With only a token, look its session up
+and revoke it:
+
+```python
+authenticated = auth.authenticate_session_token(token)
+if authenticated is not None:
+    auth.revoke_session(authenticated.session.id, user_id=authenticated.user.id)
+```
+
+## Documentation
+
+- The docs name FastAPI and Django as the supported frameworks. They described
+  the library as framework-agnostic, through functions that are now private.
+- The Quick Start no longer defines its own `POST /logout`: the router already
+  serves that path, so the example's handler was never reached.
+- The package has a README, which is its description on PyPI.
+
+This release was contributed by [@patrick91](https://github.com/patrick91) in [#145](https://github.com/usecross/cross-auth/pull/145)
+
+0.66.0 - 2026-12-10
+-------------------
+
+A cleanup of the library's internals. Its routes and views answer a valid
+request with the same status and the same content as before. It removes about
+300 lines of source, a third of its casts and most of its lint and type
+suppressions.
+
+`cross_auth` now exports the types its public signatures already used:
+`AccountLinkingConfig`, `Config`, `SessionMetadata`, `UserCanAuthenticate`,
+`PasswordStorage`, `SessionActivityStorage`, `TokenErrorResponse` and
+`ValidatedUserInfo`. `ReadSessionStorage` is new: the protocol for an accounts
+storage with `with_read_session`, which
+`authenticate_session_token(..., db_session=...)` needs.
+`cross_auth.storage.sqlmodel` declares `__all__`. `typing-extensions`, which the
+package already imported, is now a declared dependency.
+
+Changes you can observe:
+
+- `str()` of a `CrossAuthException`, and of its subclasses, is its error code.
+  It was the repr of the arguments, and empty for `MFARequired`.
+- A provider's `build_authorization_url` receives `login_hint` on connect and
+  link flows too (as `None`). An override already had to accept it for sign-in.
+- An `AppleProvider` subclass that sets `scopes` gets those scopes. The
+  authorization URL used a fixed `name email`.
+- `OIDCProvider.issuer` is an instance attribute for type checkers, not a
+  `ClassVar`.
+- A JWKS key that carries private parameters is skipped, so its token is
+  answered as `invalid_token`.
+- An error that a provider's `trusts_email` or `allows_different_emails` raises
+  while a link is finalized keeps its own status code. It was answered with 400.
+- When a stored link record cannot be parsed, the log names the validation error
+  types and no longer includes the record, which holds the provider code.
+- The JSON body of the 403 `mfa_required` answer has the same keys and values,
+  without spaces after separators.
+- A storage is asked for `with_read_session` through the `ReadSessionStorage`
+  protocol. One that offers it only through `__getattr__` is no longer found, as
+  for the other storage protocols.
+- `AfterMFAVerifyEvent.success` is always a bool after a password
+  reauthentication. It carried whatever the password check returned.
+- Django: a `CROSS_AUTH` setting that is not a dict raises
+  `ImproperlyConfigured`, and so does a `create_user` that returns something
+  other than a user. Both raised `TypeError` or `AttributeError`.
+- Django: the storage classes type their id parameters as `object`, not `Any`,
+  so an override that narrows one fails a type check.
+- Django: `cross_auth.django.views.DjangoLogin` no longer takes a `bridge`
+  argument.
+
+The docs no longer say hooks may be async, they document `mfa_method`,
+`login_method` and `store_ip`, and the custom provider page's examples match the
+provider API.
+
+The docs also no longer describe the functions in `cross_auth._session` and
+`cross_auth._password`. They still import, but they are private and may change
+without notice. Use the `CrossAuth` methods:
+
+| Function                                 | Use                                                   |
+| ---------------------------------------- | ----------------------------------------------------- |
+| `create_session(...)`                    | `auth.login(...)` or `auth.issue_session_token(...)`  |
+| `get_session(token, storage)`            | `auth.authenticate_session_token(token)`              |
+| `get_current_user(request, ...)`         | `auth.get_current_user(request)`                      |
+| `get_current_session(request, ...)`      | `auth.get_current_session(request)`                   |
+| `delete_session(...)`                    | `auth.logout(...)` or `auth.revoke_session(...)`      |
+| `hash_password(password)`                | `auth.password_hasher.hash(password)`                 |
+| `authenticate(email, password, storage)` | `auth.authenticate(email, password)`                  |
+| The cookie helpers                       | None: `auth.login` and `auth.logout` set and clear it |
+
+This release was contributed by [@patrick91](https://github.com/patrick91) in [#144](https://github.com/usecross/cross-auth/pull/144)
+
+0.65.0 - 2026-12-09
+-------------------
+
+Two-factor authentication: authenticator apps (TOTP) and single-use recovery
+codes, for FastAPI, SQLModel storage and Django. It is off until you configure
+`config["mfa"]` with an `mfa_storage` (or `CROSS_AUTH["MFA"]` on Django).
+
+When a user has an authenticator, no sign-in issues a credential until they
+enter a code: password logins, the password grant, OAuth callbacks and
+`sign_in_with_id_token`. Provider sign-ins are challenged too unless you set
+`require_for_providers` to `False`; `requires_mfa` replaces the rule. The
+default rule does not challenge device logins (`login_method="device"`), which a
+user approves from a browser where they are already signed in. Their sessions
+never count as a recent sign-in: they must `reauthenticate` before they enroll,
+regenerate recovery codes or remove a factor. With 2FA on, a `login` before hook
+that renames a `"device"` login raises `ValueError`.
+
+- `CrossAuth` gains `start_totp_enrollment`, `confirm_totp_enrollment`,
+  `regenerate_recovery_codes`, `remove_mfa_factor`, `reauthenticate`,
+  `get_mfa_status`, `complete_mfa_login` and `verify_mfa`; the router mounts
+  `/mfa`, `/mfa/totp/enroll`, `/mfa/totp/confirm`, `/mfa/recovery-codes`,
+  `/mfa/factors/{id}/remove`, `/mfa/verify` and `/reauthenticate`.
+- With 2FA on, `login()`, `issue_session_token()` and `sign_in_with_id_token()`
+  raise `MFARequired` for a user who needs a code.
+- A `requires_mfa` that returns `True` for a user without a factor requires 2FA
+  of them: their sign-in raises `MFARequired` with `enrollment_required`, sets
+  an authenticator up with its challenge (`/mfa/totp/enroll` and
+  `/mfa/totp/confirm`, or `start_totp_enrollment(challenge=...)` and
+  `confirm_totp_enrollment(challenge=...)`), which signs the user out of their
+  other sessions unless a `session.revoke` hook refuses, then finishes without a
+  code. `get_pending_mfa()` tells a verify page which step is next; Django's
+  verify page does all of them. The user needs a verified email unless
+  `allow_unverified_email` is set, and the password grant answers
+  `mfa_enrollment_required`.
+- `challenge_ttl` is at most 3600 seconds, `reauthentication_max_age` at most
+  86400 and `lockout_seconds` at most 30 days; a larger value raises
+  `ValueError`. So do an `issuer` with a `:` and, with providers, a missing
+  `verify_url` (unless `require_for_providers` is `False` and you pass no
+  `requires_mfa`).
+- With 2FA on, a sign-in for a user the accounts storage does not return is
+  refused with `access_denied`.
+- TOTP secrets are encrypted with the first of `secret_keys`. One an older key
+  encrypted moves to the first when its code is next accepted; one no key reads
+  logs a warning. Recovery codes have 16 characters.
+- Once the code checks out, every sign-in asks `user_can_authenticate` again, so
+  a user refused while their sign-in waited is refused then, with the refusal
+  the rule returns or raises.
+- `reauthenticate(password=...)` checks the password with `CrossAuth`'s
+  `password_hasher`, as sign-in does; Django checks it with `check_password()`.
+- Revoking a user's sessions also ends their sign-ins that are waiting for a
+  code, which then answer `invalid_challenge` (`invalid_grant` from `/token`):
+  `change_password()` (unless called with `revoke_other_sessions=False`),
+  `revoke_all_sessions()`, `revoke_other_sessions()`,
+  `POST /sessions/revoke-others`, `POST /logout` with `{"scope": "all"}`, and
+  Django's `revoke_other_sessions()`. Revoking one session does not.
+- SQLModel: `SQLModelMFAFactor`, `SQLModelRecoveryCode` and
+  `SQLModelMFAStorage`, whose factor table's `user_id` must be a foreign key to
+  your user table; `SQLModelSession` gains `mfa_method`. Before you deploy, add
+  the nullable `mfa_method` column to every existing session table, even with
+  MFA off: session reads select it.
+- Django: migration `0005_mfa` (run `migrate`), `cross_auth.django.mfa` with
+  `MFAMiddleware`, the verify page (or your own, with `MFA["verify_url"]` and
+  `get_pending_mfa`) and the JSON views, new signals, checks `E006` and `E008`,
+  and `cross_auth.django.test.login_with_mfa`. With MFA on,
+  `cross_auth.django.sessions` is required and Django's `update_last_login`
+  waits for the second factor. A login that waits for its code ends the session
+  its user was already signed in to. `W001` now only warns about other MFA apps.
+- `BrowserLogin.login`, `SessionStorage.create`, `BeforeLoginEvent` and
+  `AfterLoginEvent` gain `mfa_method`. Custom session storages need the new
+  argument only when 2FA is on.
+- `TokenIssueRequest` gains `mfa_method`, the second factor the sign-in passed,
+  and `issue_session_token()` takes it: a `token_issuer` that issues sessions
+  with `issue_session_token()` passes `mfa_method=request.mfa_method`, so a
+  sign-in that entered its code is not asked again.
+- `AfterTokenPasswordEvent` replaces `request` with `scope`, so the event no
+  longer carries the password; it now also runs for password grants finished
+  through 2FA.
+- Custom `MFAStorage` implementations: `create_factor` takes
+  `recovery_code_hashes` and returns `(factor, first)`, `delete_factor` returns
+  how many factors are left (`None` if none was deleted) and removes the
+  recovery codes with the last one, and `replace_recovery_codes` returns `False`
+  without a factor. Each runs under a per-user lock, as do `record_failure`,
+  `lock`, `reset_failures`, `claim_totp_step` and `use_recovery_code`; take it
+  before any factor or recovery-code row. `claim_totp_step` takes `data`, the
+  factor's new data to store in the same write. The new `on_commit` delivers the
+  2FA after hooks once the change is committed. `MFAStorage`, `MFAFactor` and
+  `MFAConfig` are importable from `cross_auth`.
+- With the password grant on, the `/token` schema documents the MFA grant and
+  its 403 and 429 answers. The MFA grant is refused once `password_grant` is
+  off.
+
+This release was contributed by [@patrick91](https://github.com/patrick91) in [#128](https://github.com/usecross/cross-auth/pull/128)
+
+Additional contributors: [@ampagent](https://github.com/ampagent)
+
+0.64.0 - 2026-12-08
+-------------------
+
+SQLModel user tables can redeclare `email` with their own type, such as a
+required `str`, including through another base class, without ty, pyright or
+mypy reporting an incompatible override. `SQLModelUser.email` is still a
+nullable, indexed column at runtime; type checkers now see it as `Any`, like
+`id`, so a table that keeps the inherited column has an untyped `email` unless
+it redeclares it.
+
+Provider endpoints are typed as instance attributes, matching how
+`GitHubProvider` and `GoogleProvider` accept custom endpoints:
+`authorization_endpoint`, `token_endpoint` and `user_info_endpoint` on
+`OAuth2Provider`, and `jwks_uri` and `jwks_cache_key` on `OIDCProvider`.
+Subclasses that set them with a plain assignment are unaffected; a subclass that
+annotates one as `ClassVar[...]` should drop the annotation.
+
+This release was contributed by [@patrick91](https://github.com/patrick91) in [#139](https://github.com/usecross/cross-auth/pull/139)
+
 0.63.2 - 2026-11-30
 -------------------
 

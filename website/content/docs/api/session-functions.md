@@ -1,15 +1,18 @@
 ---
-title: Session Functions
-description: API reference for session management functions.
+title: Session Methods
+description: API reference for CrossAuth's session methods.
 order: 2
 section: API Reference
 ---
 
-## High-Level API (FastAPI)
+## CrossAuth Methods (FastAPI)
 
 The FastAPI `CrossAuth` class provides these public methods for session
 management. See [Session Authentication](/docs/session-authentication) for usage
-examples.
+examples. They are the supported way to create, read and end sessions. The
+methods that sign a user in (`login`, `issue_session_token` and
+`sign_in_with_id_token`) apply `user_can_authenticate`, two-factor
+authentication and the `login` hooks.
 
 ### `CrossAuth(..., user_can_authenticate=...)`
 
@@ -53,6 +56,22 @@ Creates a session and sets the session cookie directly on the provided FastAPI
 `Response`. Raises `CrossAuthException` for a user `user_can_authenticate`
 refuses, before the `login` hooks run: `access_denied`, or the one it returns or
 raises.
+
+### `issue_session_token(user_id, max_age=..., metadata=..., login_method=...)`
+
+Creates a session and returns its bearer token with the session record, for
+clients that send `Authorization: Bearer ...` instead of a cookie. No cookie is
+set. `max_age` overrides the configured session lifetime. Raises
+`CrossAuthException` as `login` does. See
+[Bearer Tokens](/docs/session-authentication#bearer-tokens).
+
+### `authenticate_session_token(token, db_session=...)`
+
+Looks a session token up without a request. Returns an `AuthenticatedSession`
+with the active `session` record and its `user`, or `None` when the token is
+unknown, revoked or expired, or when `user_can_authenticate` refuses the user.
+See
+[Authenticate a Session Token](/docs/session-authentication#authenticate-a-session-token).
 
 ### `logout(request, response=...)`
 
@@ -120,7 +139,11 @@ default bcrypt hasher for a password over 72 bytes. The accounts storage needs a
 
 The three revoke methods run the
 [`session.revoke` hooks](/docs/hooks#sessionrevoke) with `request` set to
-`None`. Expired sessions keep their `expired` status and are not counted.
+`None`. Expired sessions keep their `expired` status and are not counted. With
+two-factor authentication, `revoke_other_sessions`, `revoke_all_sessions` and
+`change_password` (unless it is called with `revoke_other_sessions=False`) also
+end the user's sign-ins that are waiting for their code (see
+[Two-Factor Authentication](/docs/two-factor#revoking-sessions-ends-waiting-sign-ins)).
 
 Session methods require `session_storage` to be configured. `auth.router` serves
 the caller's own sessions over HTTP with the same storage; see
@@ -151,123 +174,3 @@ Denies the request, so the device's next poll gets `access_denied`. Returns as
 The device methods need `OAuthServer(device=DeviceGrant(...))` and raise
 `RuntimeError` without it; see
 [Device Authorization Grant](/docs/oauth#device-authorization-grant).
-
----
-
-## Low-Level Functions
-
-These functions from `cross_auth._session` are used internally and can be
-imported directly for custom framework integrations.
-
-### create_session()
-
-Creates a new session in storage and returns the opaque session token and
-session record.
-
-```python
-from cross_auth._session import create_session
-
-session_token, session_record = create_session(user_id, storage, max_age=86400)
-```
-
-#### Parameters
-
-| Parameter | Type             | Default | Description                       |
-| --------- | ---------------- | ------- | --------------------------------- |
-| `user_id` | `str`            | —       | The ID of the authenticated user. |
-| `storage` | `SessionStorage` | —       | Storage backend for sessions.     |
-| `max_age` | `int`            | `86400` | Session lifetime in seconds.      |
-
-#### Returns
-
-`tuple[str, SessionRecord]` -- The opaque session token and session record.
-
----
-
-### get_session()
-
-Retrieves a session from storage by its opaque token.
-
-```python
-from cross_auth._session import get_session
-
-session = get_session(session_token, storage)
-```
-
-#### Parameters
-
-| Parameter       | Type             | Description                          |
-| --------------- | ---------------- | ------------------------------------ |
-| `session_token` | `str`            | The token from a cookie or header.   |
-| `storage`       | `SessionStorage` | Storage backend for session records. |
-
-#### Returns
-
-`SessionRecord | None` -- The session record, or `None` if not found, expired,
-or revoked.
-
----
-
-### delete_session()
-
-Revokes a session in storage. No-op if the session doesn't exist.
-
-```python
-from cross_auth._session import delete_session
-
-delete_session(session_token, storage)
-```
-
-#### Parameters
-
-| Parameter       | Type             | Description                          |
-| --------------- | ---------------- | ------------------------------------ |
-| `session_token` | `str`            | The session token to revoke.         |
-| `storage`       | `SessionStorage` | Storage backend for session records. |
-
----
-
-### make_session_cookie()
-
-Creates a `Cookie` object with the session token and secure defaults.
-
-```python
-from cross_auth._session import make_session_cookie
-
-cookie = make_session_cookie(session_token, config=None)
-```
-
-#### Parameters
-
-| Parameter       | Type                    | Default | Description                               |
-| --------------- | ----------------------- | ------- | ----------------------------------------- |
-| `session_token` | `str`                   | —       | The session token to store in the cookie. |
-| `config`        | `SessionConfig \| None` | `None`  | Optional configuration overrides.         |
-
-#### Returns
-
-`Cookie` -- A cookie object ready to be sent to the browser.
-
----
-
-### make_clear_cookie()
-
-Creates a `Cookie` object that clears the session cookie (empty value,
-`max_age=0`).
-
-```python
-from cross_auth._session import make_clear_cookie
-
-cookie = make_clear_cookie(config=None)
-```
-
-#### Parameters
-
-| Parameter | Type                    | Default | Description                                                                                            |
-| --------- | ----------------------- | ------- | ------------------------------------------------------------------------------------------------------ |
-| `config`  | `SessionConfig \| None` | `None`  | Optional configuration (uses same `name`, `path`, `domain` so the browser matches the correct cookie). |
-
-#### Returns
-
-`Cookie` -- A cookie object that instructs the browser to delete the session
-cookie.

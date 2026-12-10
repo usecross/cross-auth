@@ -82,9 +82,16 @@ jobs:
     # Keep the browser runner on a supported Playwright distribution.
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      # How long the page with the changed specs' videos is kept.
+      VIDEO_RETENTION_DAYS: 2
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          # A pull request's merge commit and its parents: the video pass
+          # compares against the first one, the base branch.
+          fetch-depth: 2
 
       - uses: actions/setup-python@v5
         with:
@@ -138,3 +145,63 @@ jobs:
             e2e/playwright-report/frameworks
             e2e/test-results/frameworks
           if-no-files-found: ignore
+
+      # A second pass, on video, over the specs this pull request changes: the
+      # files it touches under e2e/ and the specs that import them. Changes to
+      # the apps or the library select nothing. It never fails the job; the
+      # job summary shows each result.
+      - name: Record the changed specs on video
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        working-directory: e2e
+        run: >-
+          bunx playwright test -c playwright.frameworks.config.ts
+          --only-changed='HEAD^1' --pass-with-no-tests
+          --output test-results/frameworks-videos --reporter list,json
+        env:
+          E2E_VIDEO: "1"
+          PLAYWRIGHT_JSON_OUTPUT_FILE: test-results/frameworks-videos.json
+
+      # One page that plays them all. It writes none when nothing was recorded.
+      - name: Put the videos on one page
+        if: ${{ !cancelled() && hashFiles('e2e/test-results/frameworks-videos.json') != '' }}
+        continue-on-error: true
+        working-directory: e2e
+        run: bun video-page.ts test-results/frameworks-videos.json test-results/e2e-videos.html
+
+      # As it is, not zipped, so the link in the job summary opens the page in
+      # the browser. The artifact takes the file's name.
+      - name: Upload the page
+        id: videos
+        if: ${{ !cancelled() && hashFiles('e2e/test-results/e2e-videos.html') != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          path: e2e/test-results/e2e-videos.html
+          archive: false
+          retention-days: ${{ env.VIDEO_RETENTION_DAYS }}
+
+      - name: List the videos in the job summary
+        if: ${{ !cancelled() && hashFiles('e2e/test-results/e2e-videos.html') != '' }}
+        continue-on-error: true
+        working-directory: e2e
+        env:
+          REPORT_URL: ${{ steps.videos.outputs.artifact-url }}
+        # The page was uploaded a moment ago, so it expires that many days from
+        # now. The table goes to the log as well.
+        run: |
+          jq -r --arg url "$REPORT_URL" --argjson days "$VIDEO_RETENTION_DAYS" '
+            [.. | objects | select(has("specs")) | .specs[] | . as $spec | .tests[]
+              | {name: "\($spec.file) › \($spec.title)", app: .projectName,
+                 result: (.results[-1].status + (if .status == "flaky" then " after a retry" else "" end)),
+                 seconds: ((.results[-1].duration / 100 | round) / 10)}]
+            | sort_by(.name, .app)
+            | "### Videos of the e2e specs this pull request changes",
+              "",
+              (if $url == "" then "The page with the videos was not uploaded."
+               else "[Watch them on one page](\($url)), which expires at \(now + $days * 86400 | strftime("%Y-%m-%d %H:%M UTC"))." end),
+              "",
+              "| Test | App | Result | Time |",
+              "| --- | --- | --- | --- |",
+              (.[] | "| \(.name | gsub("\\|"; "\\|")) | \(.app) | \(.result) | \(.seconds) s |")
+          ' test-results/frameworks-videos.json | tee -a "$GITHUB_STEP_SUMMARY"

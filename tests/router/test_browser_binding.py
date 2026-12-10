@@ -148,8 +148,10 @@ def test_provider_error_requires_browser_and_clears_cookie(client, secondary_sto
 
 @respx.mock
 def test_wrong_provider_does_not_consume_state(build_auth, secondary_storage):
-    other = FakeProvider(client_id="other")
-    other.id = "other"
+    class OtherProvider(FakeProvider):
+        id = "other"
+
+    other = OtherProvider(client_id="other")
     original = FakeProvider(client_id="fake")
     auth = build_auth(providers=[original, other])
     app = FastAPI()
@@ -288,7 +290,7 @@ def test_account_switch_rejects_callback(
         state = parse_qs(urlparse(url).query)["state"][0]
         other_user = replace(accounts_storage.find_user_by_id("test"), id="other")
         monkeypatch.setattr(
-            auth._router.context, "get_user_from_request", lambda request: other_user
+            auth.router.context, "get_user_from_request", lambda request: other_user
         )
         response = browser.get(
             "/fake/callback", params={"code": "code", "state": state}

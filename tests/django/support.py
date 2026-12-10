@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import secrets
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any, TypeVar
+from urllib.parse import urlencode
 
 from django.conf import settings
 from django.contrib.auth.base_user import AbstractBaseUser
@@ -12,13 +17,18 @@ from django.db import connections
 from django.http import HttpResponseBase
 from django.test import Client
 
-from cross_auth._storage import SocialAccountCreate
-from cross_auth.django.models import SocialAccount
+from cross_auth import SocialAccountCreate
+from cross_auth._authorization_code import AUTH_CODE_KEY
+from cross_auth.django.models import ExpiringValue, Session, SocialAccount
 from cross_auth.django.storage import DjangoAccountsStorage
 
+from .clients import SPA_REDIRECT
 from .fake_google import Account, Authorization, FakeGoogle
 
 CUSTOM_USER = settings.AUTH_USER_MODEL != "auth.User"
+# What app(), an OAuth client's own code, sends with each request.
+USER_AGENT = "ExampleApp/3.2 (iPhone; iOS 19.1)"
+IP = "203.0.113.7"
 _T = TypeVar("_T")
 
 
@@ -32,9 +42,9 @@ def make_user(
     """Create a user the way the application itself would."""
     user: AbstractBaseUser
     if CUSTOM_USER:
-        from tests.django.custom_user.models import User as CustomUser
+        from tests.django.custom_user.models import user_manager
 
-        user = CustomUser.objects.db_manager(using).create_user(
+        user = user_manager(using).create_user(
             email, display_name="Test", password=password
         )
     else:
@@ -44,7 +54,8 @@ def make_user(
             email, email=email, password=password
         )
     if not is_active:
-        user.is_active = False
+        # ty cannot assign through django-stubs' BooleanField descriptor.
+        user.is_active = False  # ty: ignore[invalid-assignment]
         user.save(using=using)
     return user
 
@@ -223,3 +234,72 @@ def sign_in(
     client: Client, google: FakeGoogle, account: Account | None = None
 ) -> HttpResponseBase:
     return google.callback(client, start_login(client, google), account)
+
+
+@dataclass
+class Pkce:
+    verifier: str = field(default_factory=lambda: secrets.token_urlsafe(48))
+
+    @property
+    def challenge(self) -> str:
+        digest = hashlib.sha256(self.verifier.encode()).digest()
+        return base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+
+
+def app() -> Client:
+    """The client's own code: no cookies of the browser's, no CSRF token."""
+    return Client(
+        enforce_csrf_checks=True,
+        headers={"User-Agent": USER_AGENT},
+        REMOTE_ADDR=IP,
+    )
+
+
+def authorize(
+    client: Client, pkce: Pkce | None = None, /, **overrides: str | None
+) -> Any:
+    params: dict[str, str | None] = {
+        "client_id": "spa",
+        "redirect_uri": SPA_REDIRECT,
+        "response_type": "code",
+        "state": "client-state",
+        "code_challenge": (pkce or Pkce()).challenge,
+        "code_challenge_method": "S256",
+        **overrides,
+    }
+    return client.get(
+        "/auth/google/authorize",
+        {key: value for key, value in params.items() if value is not None},
+    )
+
+
+def post_token(form: dict[str, str]) -> Any:
+    """Post a form to the token view as an OAuth client does: URL-encoded."""
+    return app().post(
+        "/auth/token",
+        urlencode(form),
+        content_type="application/x-www-form-urlencoded",
+    )
+
+
+def exchange(code: str, pkce: Pkce, /, **overrides: str) -> Any:
+    return post_token(
+        {
+            "grant_type": "authorization_code",
+            "code": code,
+            "client_id": "spa",
+            "redirect_uri": SPA_REDIRECT,
+            "code_verifier": pkce.verifier,
+            **overrides,
+        }
+    )
+
+
+def authorization_codes() -> int:
+    """How many codes are waiting for a client to exchange them."""
+    prefix = AUTH_CODE_KEY.format(code="")
+    return ExpiringValue.objects.filter(key__startswith=prefix).count()
+
+
+def row_of(token: str) -> Session:
+    return Session.objects.get(token_hash=hashlib.sha256(token.encode()).hexdigest())

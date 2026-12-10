@@ -5,8 +5,7 @@ from fastapi import FastAPI
 from fastapi.openapi.utils import get_openapi
 from fastapi.testclient import TestClient
 
-from cross_auth._context import AccountsStorage, SecondaryStorage
-from cross_auth._storage import SessionStorage
+from cross_auth import AccountsStorage, SecondaryStorage, SessionStorage
 from cross_auth.router import AuthRouter
 
 from ..conftest import LEGACY_PASSWORD_SERVER
@@ -45,7 +44,7 @@ def test_app(
 
         return openapi_schema
 
-    app.openapi = custom_openapi  # ty: ignore[invalid-assignment]  # FastAPI types openapi as a method; the test swaps in a schema builder
+    app.openapi = custom_openapi
 
     return app
 

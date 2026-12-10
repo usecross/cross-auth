@@ -70,6 +70,8 @@ else:
 # Framework-owned session keys start with an underscore, like Django's own
 # ``_auth_user_id``. Cross Auth's login stores the provider here.
 LOGIN_METHOD_SESSION_KEY = "_cross_auth_login_method"
+# The second factor the session's login passed, set once 2FA is verified.
+MFA_METHOD_SESSION_KEY = "_cross_auth_mfa_method"
 
 logger = logging.getLogger(__name__)
 
@@ -136,27 +138,23 @@ class SessionStore(_DatabaseSessionStore):
         now = timezone.now()
         user_id = data.get(SESSION_KEY)
         login_method = data.get(LOGIN_METHOD_SESSION_KEY)
-        # django-stubs leaves out the store's private methods.
-        key = self._get_or_create_session_key()  # ty: ignore[unresolved-attribute]
-        session = self.model(
-            session_key=key,
-            session_data=self.encode(data),
-            expire_date=self.get_expiry_date(),
-            user_id=(
-                None
-                if user_id is None
-                else get_user_model()._meta.pk.to_python(user_id)
-            ),
-            login_method=(
-                login_method
-                if data.get(BACKEND_SESSION_KEY) == BACKEND
-                and isinstance(login_method, str)
-                else None
-            ),
-            created_at=now,
-            last_activity=now,
-            updated_at=now,
+        mfa_method = data.get(MFA_METHOD_SESSION_KEY)
+        session = super().create_model_instance(data)
+        session.user_id = (
+            None if user_id is None else get_user_model()._meta.pk.to_python(user_id)
         )
+        session.login_method = (
+            login_method
+            if data.get(BACKEND_SESSION_KEY) == BACKEND
+            and isinstance(login_method, str)
+            else None
+        )
+        session.mfa_method = (
+            mfa_method if user_id is not None and isinstance(mfa_method, str) else None
+        )
+        session.created_at = now
+        session.last_activity = now
+        session.updated_at = now
         if self._client is not None:
             session.user_agent = self._client.user_agent
             session.ip = self._client.ip
@@ -174,19 +172,19 @@ class SessionStore(_DatabaseSessionStore):
         if self.session_key is None:
             return self.create()
 
-        data = self._get_session(  # ty: ignore[unresolved-attribute]
+        # django-stubs leaves out the store's private methods.
+        data = self._get_session(  # ty: ignore[missing-attribute]
             no_load=must_create
         )
         session = self.create_model_instance(data)
-        using = self.alias
 
         try:
-            with transaction.atomic(using=using):
+            with transaction.atomic(using=self.alias):
                 if must_create:
-                    session.save(force_insert=True, using=using)
+                    session.save(force_insert=True, using=self.alias)
                     written = True
                 else:
-                    written = self._write(session.session_key, session, using)
+                    written = self._write(session.session_key, session, self.alias)
         except IntegrityError:
             if must_create and self.exists(session.session_key):
                 raise CreateError
@@ -210,7 +208,7 @@ class SessionStore(_DatabaseSessionStore):
         # Moving the stored row to the new key instead keeps a single row for
         # the session, with its public_id and created_at, and a session that
         # was revoked meanwhile stays revoked: there is no row left to move.
-        data = self._session  # ty: ignore[unresolved-attribute]
+        data = self._session  # ty: ignore[missing-attribute]
         key = self.session_key
         if key is None:
             # Nothing is stored under the cookie's key.
@@ -218,13 +216,12 @@ class SessionStore(_DatabaseSessionStore):
 
         while True:
             self._session_key = (
-                self._get_new_session_key()  # ty: ignore[unresolved-attribute]
+                self._get_new_session_key()  # ty: ignore[missing-attribute]
             )
             session = self.create_model_instance(data)
-            using = self.alias
             try:
-                with transaction.atomic(using=using):
-                    moved = self._write(key, session, using)
+                with transaction.atomic(using=self.alias):
+                    moved = self._write(key, session, self.alias)
             except IntegrityError:
                 if self.exists(session.session_key):
                     # Another session took the new key first.
@@ -258,6 +255,7 @@ class SessionStore(_DatabaseSessionStore):
             "expire_date": session.expire_date,
             "user_id": session.user_id,
             "login_method": session.login_method,
+            "mfa_method": session.mfa_method,
             "last_activity": session.last_activity,
             "updated_at": session.updated_at,
         }
@@ -307,7 +305,8 @@ class SessionStore(_DatabaseSessionStore):
         )
         if session is None:
             self._session_key = None
-        self._loaded(session)
+        else:
+            self._row = _Row.of(session)
 
         return session
 
@@ -351,10 +350,6 @@ class SessionStore(_DatabaseSessionStore):
     async def aclear_expired(cls) -> None:
         await sync_to_async(cls.clear_expired)()
 
-    def _loaded(self, session: Session | None) -> None:
-        if session is not None:
-            self._row = _Row.of(session)
-
     def record_activity(self) -> None:
         """Update the stored ``last_activity``, at most once per interval.
 
@@ -374,9 +369,9 @@ class SessionStore(_DatabaseSessionStore):
         since = now - conf.session_activity_interval
         rows = self._live_sessions(self.alias).filter(session_key=row.session_key)
         if row.last_activity > since:
-            if row.ip is not None and not conf.session_store_ip:
-                if self._update(rows, ip=None):
-                    self._row = replace(row, ip=None)
+            clear_ip = row.ip is not None and not conf.session_store_ip
+            if clear_ip and self._update(rows, ip=None):
+                self._row = replace(row, ip=None)
             return
 
         changes: dict[str, object] = {"last_activity": now}
@@ -439,7 +434,7 @@ class SessionMiddleware(DjangoSessionMiddleware):
         self, request: HttpRequest, response: HttpResponse
     ) -> HttpResponse:
         response = super().process_response(request, response)
-        session = getattr(request, "session", None)
+        session = request.session
         # Like Django's save, skipped for server errors.
         if isinstance(session, SessionStore) and response.status_code < 500:
             session.record_activity()

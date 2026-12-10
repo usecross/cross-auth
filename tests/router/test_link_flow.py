@@ -11,55 +11,26 @@ import respx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from cross_auth import SecondaryStorage
 from cross_auth._auth_flow import LinkCodeData
-from cross_auth._storage import SecondaryStorage
 
-from .conftest import load_auth_request, mock_token_and_userinfo
-
-
-_LINK_CODE_CHALLENGE = "n4bQgYhMfWWaL-qgxVrQFaO_TxsrC4Is0V1sFbDwCgg"
-_LINK_CODE_VERIFIER = "test"  # matches the challenge above
-
-
-def _store_link_code(
-    secondary_storage: SecondaryStorage,
-    *,
-    code: str = "link-code",
-    user_id: str = "test",
-    provider_code: str = "provider-code",
-    expires_at: datetime | None = None,
-) -> str:
-    secondary_storage.set(
-        f"oauth:link_request:v2:{code}",
-        LinkCodeData(
-            provider_id="fake",
-            expires_at=expires_at
-            or (datetime.now(tz=timezone.utc) + timedelta(minutes=10)),
-            client_id="app-client",
-            redirect_uri="http://client.example/cb",
-            code_challenge=_LINK_CODE_CHALLENGE,
-            code_challenge_method="S256",
-            user_id=user_id,
-            provider_code=provider_code,
-        ).model_dump_json(),
-    )
-    return code
-
-
-def _auth_enabled_client(build_auth) -> TestClient:
-    auth = build_auth(config={"account_linking": {"enabled": True}})
-    app = FastAPI()
-    app.include_router(auth.router)
-    return TestClient(app, follow_redirects=False)
+from .conftest import (
+    LINK_CODE_CHALLENGE,
+    LINK_CODE_VERIFIER,
+    auth_enabled_client,
+    load_auth_request,
+    mock_token_and_userinfo,
+    store_link_code,
+)
 
 
 def test_link_requires_authentication(build_auth):
-    c = _auth_enabled_client(build_auth)
+    c = auth_enabled_client(build_auth)
     resp = c.post(
         "/fake/link",
         json={
             "redirect_uri": "http://client.example/cb",
-            "code_challenge": _LINK_CODE_CHALLENGE,
+            "code_challenge": LINK_CODE_CHALLENGE,
             "code_challenge_method": "S256",
             "client_id": "app-client",
         },
@@ -79,7 +50,7 @@ def test_link_requires_linking_enabled(build_auth):
             headers={"Authorization": "Bearer test"},
             json={
                 "redirect_uri": "http://client.example/cb",
-                "code_challenge": _LINK_CODE_CHALLENGE,
+                "code_challenge": LINK_CODE_CHALLENGE,
                 "code_challenge_method": "S256",
                 "client_id": "app-client",
             },
@@ -91,13 +62,13 @@ def test_link_requires_linking_enabled(build_auth):
 def test_link_returns_authorization_url_and_stores_request(
     build_auth, secondary_storage: SecondaryStorage
 ):
-    with _auth_enabled_client(build_auth) as c:
+    with auth_enabled_client(build_auth) as c:
         resp = c.post(
             "/fake/link",
             headers={"Authorization": "Bearer test"},
             json={
                 "redirect_uri": "http://client.example/cb",
-                "code_challenge": _LINK_CODE_CHALLENGE,
+                "code_challenge": LINK_CODE_CHALLENGE,
                 "code_challenge_method": "S256",
                 "client_id": "app-client",
                 "state": "client-state",
@@ -124,13 +95,13 @@ def test_link_returns_authorization_url_and_stores_request(
 def test_link_callback_stores_link_code(
     build_auth, secondary_storage: SecondaryStorage
 ):
-    with _auth_enabled_client(build_auth) as c:
+    with auth_enabled_client(build_auth) as c:
         resp = c.post(
             "/fake/link",
             headers={"Authorization": "Bearer test"},
             json={
                 "redirect_uri": "http://client.example/cb",
-                "code_challenge": _LINK_CODE_CHALLENGE,
+                "code_challenge": LINK_CODE_CHALLENGE,
                 "code_challenge_method": "S256",
                 "client_id": "app-client",
             },
@@ -159,13 +130,13 @@ def test_link_callback_stores_link_code(
 def test_finalize_link_creates_social_account(build_auth, accounts_storage):
     mock_token_and_userinfo(email="test@example.com", provider_user_id="linked-id")
 
-    with _auth_enabled_client(build_auth) as c:
+    with auth_enabled_client(build_auth) as c:
         start = c.post(
             "/fake/link",
             headers={"Authorization": "Bearer test"},
             json={
                 "redirect_uri": "http://client.example/cb",
-                "code_challenge": _LINK_CODE_CHALLENGE,
+                "code_challenge": LINK_CODE_CHALLENGE,
                 "code_challenge_method": "S256",
                 "client_id": "app-client",
             },
@@ -184,7 +155,7 @@ def test_finalize_link_creates_social_account(build_auth, accounts_storage):
             headers={"Authorization": "Bearer test"},
             json={
                 "link_code": link_code,
-                "code_verifier": _LINK_CODE_VERIFIER,
+                "code_verifier": LINK_CODE_VERIFIER,
             },
         )
 
@@ -199,16 +170,16 @@ def test_finalize_link_creates_social_account(build_auth, accounts_storage):
 
 
 def test_finalize_link_requires_authentication(build_auth):
-    with _auth_enabled_client(build_auth) as c:
+    with auth_enabled_client(build_auth) as c:
         resp = c.post(
             "/fake/finalize-link",
-            json={"link_code": "anything", "code_verifier": _LINK_CODE_VERIFIER},
+            json={"link_code": "anything", "code_verifier": LINK_CODE_VERIFIER},
         )
     assert resp.status_code == 401
 
 
 def test_finalize_link_rejects_invalid_json(build_auth):
-    with _auth_enabled_client(build_auth) as c:
+    with auth_enabled_client(build_auth) as c:
         resp = c.post(
             "/fake/finalize-link",
             headers={"Authorization": "Bearer test"},
@@ -221,17 +192,17 @@ def test_finalize_link_rejects_invalid_json(build_auth):
 def test_finalize_link_rejects_expired_link(
     build_auth, secondary_storage: SecondaryStorage
 ):
-    link_code = _store_link_code(
+    link_code = store_link_code(
         secondary_storage,
         code="expired-link",
         expires_at=datetime.now(tz=timezone.utc) - timedelta(seconds=1),
     )
 
-    with _auth_enabled_client(build_auth) as c:
+    with auth_enabled_client(build_auth) as c:
         resp = c.post(
             "/fake/finalize-link",
             headers={"Authorization": "Bearer test"},
-            json={"link_code": link_code, "code_verifier": _LINK_CODE_VERIFIER},
+            json={"link_code": link_code, "code_verifier": LINK_CODE_VERIFIER},
         )
 
     assert resp.status_code == 400
@@ -241,13 +212,13 @@ def test_finalize_link_rejects_expired_link(
 def test_finalize_link_rejects_wrong_user(
     build_auth, secondary_storage: SecondaryStorage
 ):
-    link_code = _store_link_code(secondary_storage, code="other-user", user_id="other")
+    link_code = store_link_code(secondary_storage, code="other-user", user_id="other")
 
-    with _auth_enabled_client(build_auth) as c:
+    with auth_enabled_client(build_auth) as c:
         resp = c.post(
             "/fake/finalize-link",
             headers={"Authorization": "Bearer test"},
-            json={"link_code": link_code, "code_verifier": _LINK_CODE_VERIFIER},
+            json={"link_code": link_code, "code_verifier": LINK_CODE_VERIFIER},
         )
 
     assert resp.status_code == 403
@@ -257,9 +228,9 @@ def test_finalize_link_rejects_wrong_user(
 def test_finalize_link_requires_code_verifier(
     build_auth, secondary_storage: SecondaryStorage
 ):
-    link_code = _store_link_code(secondary_storage, code="missing-verifier")
+    link_code = store_link_code(secondary_storage, code="missing-verifier")
 
-    with _auth_enabled_client(build_auth) as c:
+    with auth_enabled_client(build_auth) as c:
         resp = c.post(
             "/fake/finalize-link",
             headers={"Authorization": "Bearer test"},
@@ -273,9 +244,9 @@ def test_finalize_link_requires_code_verifier(
 def test_finalize_link_rejects_invalid_code_verifier(
     build_auth, secondary_storage: SecondaryStorage
 ):
-    link_code = _store_link_code(secondary_storage, code="bad-verifier")
+    link_code = store_link_code(secondary_storage, code="bad-verifier")
 
-    with _auth_enabled_client(build_auth) as c:
+    with auth_enabled_client(build_auth) as c:
         resp = c.post(
             "/fake/finalize-link",
             headers={"Authorization": "Bearer test"},
@@ -290,16 +261,16 @@ def test_finalize_link_rejects_invalid_code_verifier(
 def test_finalize_link_reports_token_exchange_failure(
     build_auth, secondary_storage: SecondaryStorage
 ):
-    link_code = _store_link_code(secondary_storage, code="token-failure")
+    link_code = store_link_code(secondary_storage, code="token-failure")
     respx.post("https://fake.example/oauth/token").mock(
         return_value=httpx.Response(400, json={"error": "invalid_grant"})
     )
 
-    with _auth_enabled_client(build_auth) as c:
+    with auth_enabled_client(build_auth) as c:
         resp = c.post(
             "/fake/finalize-link",
             headers={"Authorization": "Bearer test"},
-            json={"link_code": link_code, "code_verifier": _LINK_CODE_VERIFIER},
+            json={"link_code": link_code, "code_verifier": LINK_CODE_VERIFIER},
         )
 
     assert resp.status_code == 400
@@ -310,7 +281,7 @@ def test_finalize_link_reports_token_exchange_failure(
 def test_finalize_link_reports_userinfo_failure(
     build_auth, secondary_storage: SecondaryStorage
 ):
-    link_code = _store_link_code(secondary_storage, code="userinfo-failure")
+    link_code = store_link_code(secondary_storage, code="userinfo-failure")
     respx.post("https://fake.example/oauth/token").mock(
         return_value=httpx.Response(
             200,
@@ -323,11 +294,11 @@ def test_finalize_link_reports_userinfo_failure(
     )
     respx.get("https://fake.example/user").mock(return_value=httpx.Response(500))
 
-    with _auth_enabled_client(build_auth) as c:
+    with auth_enabled_client(build_auth) as c:
         resp = c.post(
             "/fake/finalize-link",
             headers={"Authorization": "Bearer test"},
-            json={"link_code": link_code, "code_verifier": _LINK_CODE_VERIFIER},
+            json={"link_code": link_code, "code_verifier": LINK_CODE_VERIFIER},
         )
 
     assert resp.status_code == 400
@@ -356,16 +327,16 @@ def test_finalize_link_requires_verified_email(
     error: str | None,
 ):
     fake_provider.trust_email = trust_email
-    link_code = _store_link_code(secondary_storage, code="unverified-email")
+    link_code = store_link_code(secondary_storage, code="unverified-email")
     mock_token_and_userinfo(email="test@example.com", email_verified=email_verified)
 
-    with _auth_enabled_client(build_auth) as c:
+    with auth_enabled_client(build_auth) as c:
         resp = c.post(
             "/fake/finalize-link",
             headers={"Authorization": "Bearer test"},
             json={
                 "link_code": link_code,
-                "code_verifier": _LINK_CODE_VERIFIER,
+                "code_verifier": LINK_CODE_VERIFIER,
                 "allow_login": True,
             },
         )
@@ -384,14 +355,14 @@ def test_finalize_link_requires_verified_email(
 def test_finalize_link_rejects_email_mismatch(
     build_auth, secondary_storage: SecondaryStorage
 ):
-    link_code = _store_link_code(secondary_storage, code="email-mismatch")
+    link_code = store_link_code(secondary_storage, code="email-mismatch")
     mock_token_and_userinfo(email="different@example.com", email_verified=True)
 
-    with _auth_enabled_client(build_auth) as c:
+    with auth_enabled_client(build_auth) as c:
         resp = c.post(
             "/fake/finalize-link",
             headers={"Authorization": "Bearer test"},
-            json={"link_code": link_code, "code_verifier": _LINK_CODE_VERIFIER},
+            json={"link_code": link_code, "code_verifier": LINK_CODE_VERIFIER},
         )
 
     assert resp.status_code == 400
@@ -400,14 +371,14 @@ def test_finalize_link_rejects_email_mismatch(
 
 @respx.mock
 def test_finalize_link_is_single_use(build_auth, secondary_storage):
-    code = _store_link_code(secondary_storage)
+    code = store_link_code(secondary_storage)
     mock_token_and_userinfo(email="test@example.com")
-    with _auth_enabled_client(build_auth) as client:
+    with auth_enabled_client(build_auth) as client:
         for expected in (200, 400):
             response = client.post(
                 "/fake/finalize-link",
                 headers={"Authorization": "Bearer test"},
-                json={"link_code": code, "code_verifier": _LINK_CODE_VERIFIER},
+                json={"link_code": code, "code_verifier": LINK_CODE_VERIFIER},
             )
             assert response.status_code == expected
     assert len(respx.calls) == 2
@@ -419,17 +390,19 @@ def test_finalize_link_rejects_wrong_provider_without_consuming(
 ):
     from .conftest import FakeProvider
 
-    other = FakeProvider(client_id="other")
-    other.id = "other"
+    class OtherProvider(FakeProvider):
+        id = "other"
+
+    other = OtherProvider(client_id="other")
     auth = build_auth(providers=[other], config={"account_linking": {"enabled": True}})
     app = FastAPI()
     app.include_router(auth.router)
-    code = _store_link_code(secondary_storage)
+    code = store_link_code(secondary_storage)
     with TestClient(app) as client:
         response = client.post(
             "/other/finalize-link",
             headers={"Authorization": "Bearer test"},
-            json={"link_code": code, "code_verifier": _LINK_CODE_VERIFIER},
+            json={"link_code": code, "code_verifier": LINK_CODE_VERIFIER},
         )
     assert response.status_code == 400
     assert secondary_storage.get(f"oauth:link_request:v2:{code}") is not None

@@ -24,12 +24,8 @@ from django.core.management import call_command
 from django.db import OperationalError, connection, transaction
 from django.test import Client, override_settings
 
+from cross_auth import SessionActivityStorage, SessionListOrder, SessionStorage
 from cross_auth._session import create_session, get_session
-from cross_auth._storage import (
-    SessionActivityStorage,
-    SessionListOrder,
-    SessionStorage,
-)
 from cross_auth.django.models import Session
 from cross_auth.django.sessions import SessionStore
 from cross_auth.django.storage import DjangoSessionRecord, DjangoSessionStorage

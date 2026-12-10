@@ -1,9 +1,7 @@
 from cross_web import HTTPRequest
 
-from cross_auth import OAuthServer
-from cross_auth._context import Context
+from cross_auth import Context, OAuthServer, TokenIssueRequest
 from cross_auth._issuer import Issuer
-from cross_auth._tokens import TokenIssueRequest
 
 from .conftest import TEST_PASSWORD, DeferredSessionStorage, legacy_password_grant
 

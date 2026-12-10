@@ -288,6 +288,5 @@ still there as attributes. Your own records are not covered: the `user` and
 password hash or stored provider tokens, and `user_info` is whatever the
 provider returned. Redact those before logging an event that carries them.
 
-For another framework, enforce the same checks in its middleware/views before
-calling Cross-Auth. Reuse its CSRF system where available; authentication and
-session helpers do not replace it.
+In Django, keep `CsrfViewMiddleware`: Cross-Auth's views rely on it. See the
+[Django](/docs/django) guide.
