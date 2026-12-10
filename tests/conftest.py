@@ -1,4 +1,5 @@
 import os
+import threading
 import time
 import uuid
 from collections.abc import Callable, Generator, Mapping
@@ -90,6 +91,7 @@ class User:
 class MemoryStorage(SecondaryStorage):
     def __init__(self) -> None:
         self.data: dict[str, tuple[str, float | None]] = {}
+        self._increment_lock = threading.Lock()
 
     def set(self, key: str, value: str, ttl: int | None = None) -> None:
         expires_at = time.monotonic() + ttl if ttl is not None else None
@@ -114,13 +116,15 @@ class MemoryStorage(SecondaryStorage):
         return value
 
     def increment(self, key: str, ttl: int) -> int:
-        current = self.get(key)
-        if current is None:
-            self.set(key, "1", ttl=ttl)
-            return 1
-        count = int(current) + 1
-        self.data[key] = (str(count), self.data[key][1])
-        return count
+        # Atomic as the protocol requires, for tests that send requests at once.
+        with self._increment_lock:
+            current = self.get(key)
+            if current is None:
+                self.set(key, "1", ttl=ttl)
+                return 1
+            count = int(current) + 1
+            self.data[key] = (str(count), self.data[key][1])
+            return count
 
 
 @dataclass

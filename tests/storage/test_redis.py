@@ -42,7 +42,10 @@ class FakeRedis:
         count = int(self.data.get(key, b"0")) + 1
         self.data[key] = self._encode(str(count))
         if count == 1:
-            self.last_ex = ttl
+            if ttl > 0:
+                self.last_ex = ttl
+            else:
+                del self.data[key]
         return count
 
     def get(self, name: str) -> RedisValue:
@@ -211,13 +214,15 @@ def test_increment_counts_from_one_and_sets_the_expiry_once():
     assert client.last_ex == 60
 
 
-def test_increment_with_non_positive_ttl_stores_nothing():
+def test_a_non_positive_ttl_keeps_no_new_counter_but_counts_a_live_one():
     client = FakeRedis()
     storage = RedisStorage(_typed(client))
-    storage.increment("attempts", ttl=60)
 
-    assert storage.increment("attempts", ttl=0) == 1
-    assert storage.get("attempts") is None
+    assert storage.increment("new", ttl=0) == 1
+    assert storage.get("new") is None
+
+    storage.increment("live", ttl=60)
+    assert storage.increment("live", ttl=0) == 2
 
 
 def test_concurrent_increments_on_a_real_server_count_every_attempt(redis_client):
@@ -239,3 +244,17 @@ def test_a_counter_on_a_real_server_starts_over_once_expired(redis_client):
     time.sleep(1.2)
 
     assert storage.increment(key, ttl=1) == 1
+
+
+def test_counting_on_a_real_server_keeps_the_first_expiry(redis_client):
+    storage = RedisStorage(redis_client)
+    key = f"attempts:{uuid.uuid4()}"
+    storage.increment(key, ttl=60)
+
+    # A sliding window would move the expiry to the longer TTL.
+    assert storage.increment(key, ttl=600) == 2
+    assert 0 < redis_client.ttl(key) <= 60
+
+    new = f"attempts:{uuid.uuid4()}"
+    assert storage.increment(new, ttl=0) == 1
+    assert redis_client.exists(new) == 0

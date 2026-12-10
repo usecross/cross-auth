@@ -518,11 +518,13 @@ class DjangoSecondaryStorage:
 
     def increment(self, key: str, ttl: int) -> int:
         while True:
-            now = timezone.now()
             # Locked the way pop locks: the write comes before the read.
             with transaction.atomic(using=self.alias):
                 rows = self._values().filter(key=key)
                 if rows.update(value=F("value")):
+                    # Read once the lock is held: waiting for it may outlast
+                    # the counter.
+                    now = timezone.now()
                     row = rows.get()
                     if row.expires_at is not None and row.expires_at <= now:
                         count, expires_at = 1, now + timedelta(seconds=ttl)
@@ -533,7 +535,9 @@ class DjangoSecondaryStorage:
             try:
                 with transaction.atomic(using=self.alias):
                     self._values().create(
-                        key=key, value="1", expires_at=now + timedelta(seconds=ttl)
+                        key=key,
+                        value="1",
+                        expires_at=timezone.now() + timedelta(seconds=ttl),
                     )
                 return 1
             except IntegrityError:

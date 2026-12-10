@@ -9,10 +9,16 @@ if TYPE_CHECKING:
 RedisValue = bytes | str | None
 
 
+# A new counter gets its expiry; one with a TTL of 0 or less has already
+# expired, so it is not kept. A live counter keeps the expiry it has.
 _INCREMENT_SCRIPT = """
 local count = redis.call('INCR', KEYS[1])
 if count == 1 then
-    redis.call('EXPIRE', KEYS[1], ARGV[1])
+    if tonumber(ARGV[1]) > 0 then
+        redis.call('EXPIRE', KEYS[1], ARGV[1])
+    else
+        redis.call('DEL', KEYS[1])
+    end
 end
 return count
 """
@@ -130,8 +136,4 @@ class RedisStorage:
         counter is left without one. Being one command on one key, it also
         works on Redis Cluster, which refuses ``MULTI`` pipelines.
         """
-        if ttl <= 0:
-            # Already expired; Redis rejects EXPIRE <= 0 by deleting the key.
-            self._client.delete(key)
-            return 1
         return int(self._client.eval(_INCREMENT_SCRIPT, 1, key, ttl))
