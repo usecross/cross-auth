@@ -677,8 +677,8 @@ def cleanup_provider_state(event: AfterOAuthDisconnectEvent) -> None:
 
 These run in the
 [device authorization grant](/docs/oauth#device-authorization-grant). The
-grant's token exchange has its own [`token.device_code`](#tokendevice_code)
-hook.
+grant's token exchange has its own
+[`token.device_code`](/docs/hooks#tokendevice-code) hook.
 
 ### `device.code`
 

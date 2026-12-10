@@ -111,12 +111,13 @@ minutes. Your own `encrypt` and `decrypt` rotate keys themselves.
 
 ### Which sign-ins are challenged
 
-By default, every sign-in of a user who has a factor, except device logins:
-`issue_session_token(..., login_method="device")`, for a device such as a CLI
-that the user approves from a browser where they are signed in. The approving
-session passed any second factor already, and the device has nowhere to enter a
-code. Since the user proved who they are in that other session, the device's own
-session never counts as a recent sign-in (see
+By default, every sign-in of a user who has a factor, except device logins: the
+[device authorization grant](/docs/oauth#device-authorization-grant), or your
+own `issue_session_token(..., login_method="device")`, for a device such as a
+CLI that the user approves from a browser where they are signed in. The
+approving session passed any second factor already, and the device has nowhere
+to enter a code. Since the user proved who they are in that other session, the
+device's own session never counts as a recent sign-in (see
 [Turning 2FA on and off](#turning-2fa-on-and-off)): it changes 2FA settings only
 after it calls `reauthenticate`. With `require_for_providers=False`, provider
 sign-ins are not challenged either, and passwords still are. For any other rule
@@ -124,8 +125,11 @@ set `requires_mfa`, which then decides alone, for device logins too:
 
 ```python
 def requires_mfa(user, login_method: str | None) -> bool:
-    # Trust Google's 2FA; challenge everything else.
-    return login_method != "google" and auth.get_mfa_status_for(user.id).enabled
+    # Trust Google's 2FA and devices approved from a signed-in browser;
+    # challenge everything else.
+    if login_method in ("google", "device"):
+        return False
+    return auth.get_mfa_status_for(user.id).enabled
 
 
 auth = CrossAuth(
@@ -140,6 +144,9 @@ auth = CrossAuth(
     },
 )
 ```
+
+The device authorization grant cannot ask for a code: a rule that returns `True`
+for a `"device"` login ends the device's poll with `mfa_required`.
 
 With 2FA on, a sign-in for a user your accounts storage does not return is
 refused with `access_denied` (403): neither rule can be asked about them.

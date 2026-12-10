@@ -828,7 +828,7 @@ def test_a_deny_after_an_approval_is_refused(
     assert approve(browser, token, codes["user_code"]).status_code == 204
 
     assert error_of(deny(browser, token, codes["user_code"])) == "invalid_user_code"
-    assert not auth.deny_device_authorization(codes["user_code"], user_id="test")
+    assert not auth.deny_device_authorization(codes["user_code"])
     assert poll(device, codes["device_code"]).status_code == 200
 
 
@@ -837,7 +837,7 @@ def test_an_approval_after_a_deny_is_refused(
 ) -> None:
     codes = start(device)
     token = sign_in(session_storage)
-    assert auth.deny_device_authorization(codes["user_code"], user_id="test")
+    assert auth.deny_device_authorization(codes["user_code"])
 
     assert error_of(approve(browser, token, codes["user_code"])) == "invalid_user_code"
     assert error_of(poll(device, codes["device_code"])) == "access_denied"
@@ -917,14 +917,14 @@ def test_a_poll_during_an_approval_is_still_pending(
 
 
 def test_nothing_creates_a_session_but_the_poll(
-    auth: CrossAuth, device: TestClient, session_storage, other_user
+    auth: CrossAuth, device: TestClient, session_storage
 ) -> None:
     approved = start(device)
     denied = start(device)
     abandoned = start(device)
 
     auth.approve_device_authorization(approved["user_code"], user_id="test")
-    auth.deny_device_authorization(denied["user_code"], user_id="other")
+    auth.deny_device_authorization(denied["user_code"])
     auth.get_device_authorization(abandoned["user_code"])
 
     assert session_storage.records == {}

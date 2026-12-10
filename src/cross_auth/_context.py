@@ -311,16 +311,11 @@ class Context:
         return issued.token, issued.expires_in
 
     def issue_token_result(
-        self,
-        request: TokenIssueRequest,
-        *,
-        after_issue: AfterIssue | None = None,
-        client_name: str | None = None,
+        self, request: TokenIssueRequest, *, after_issue: AfterIssue | None = None
     ) -> IssuedToken:
         """Issue a bearer credential together with its actual commit scheduler.
 
-        ``after_issue`` is as for ``run_login``. ``client_name`` is the client's
-        display name, which a new session stores with its client id.
+        ``after_issue`` is as for ``run_login``.
         """
         token_issuer = (
             None if self.oauth_server is None else self.oauth_server.token_issuer
@@ -360,8 +355,9 @@ class Context:
             "client_id": request.client_id,
             **request_metadata(request.http_request, self.session_config),
         }
-        if client_name is not None:
-            metadata["client_name"] = client_name
+        client = self.get_client(request.client_id)
+        if client is not None and client.client_name is not None:
+            metadata["client_name"] = client.client_name
         session_token, _, expires_in = issue_bearer_session(
             request.user_id,
             hooks=self.hooks,

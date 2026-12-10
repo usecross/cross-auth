@@ -498,6 +498,21 @@ class AfterTokenAuthorizationCodeEvent:
     token_response: TokenResponse
 
 
+@dataclass(frozen=True, slots=True)
+class BeforeTokenDeviceCodeEvent:
+    client_id: str
+    user_id: str
+    scope: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class AfterTokenDeviceCodeEvent:
+    request: DeviceCodeGrantRequest
+    user_id: str
+    device_authorization: DeviceAuthorization
+    token_response: TokenResponse
+
+
 # What a second factor was checked for: finishing a sign-in, confirming a new
 # authenticator, or recent authentication before a 2FA change.
 MFAVerifyPurpose = Literal["sign_in", "enrollment", "reauthenticate"]
@@ -570,18 +585,3 @@ class AfterMFAFactorDeleteEvent:
 class AfterMFARecoveryCodesRegenerateEvent:
     user_id: str
     count: int
-
-
-@dataclass(frozen=True, slots=True)
-class BeforeTokenDeviceCodeEvent:
-    client_id: str
-    user_id: str
-    scope: str | None
-
-
-@dataclass(frozen=True, slots=True)
-class AfterTokenDeviceCodeEvent:
-    request: DeviceCodeGrantRequest
-    user_id: str
-    device_authorization: DeviceAuthorization
-    token_response: TokenResponse

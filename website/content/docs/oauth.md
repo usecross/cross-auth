@@ -133,6 +133,11 @@ and a matching `redirect_uri`. A client registered for one callback cannot use
 another client's callback. To combine hardcoded and database clients, implement
 that precedence in your lookup.
 
+Give a client a `client_name` to show users which application a session belongs
+to: `/token` stores it, with the client ID, on the sessions it creates, and
+[`GET /sessions`](/docs/session-authentication#list-and-revoke-sessions) returns
+it.
+
 Matching uses the complete original URL string, including scheme, host, port,
 path, query string, and case. Register each intended variation explicitly:
 `http://localhost:5173/callback` does not match
@@ -323,8 +328,7 @@ oauth_server = OAuthServer(
 - `expires_in` is how long a request waits for the user, 900 seconds by default,
   and `interval` how long the device waits between polls, 5 seconds by default.
 - Any client `get_client` returns can use the grant. A CLI needs no redirect
-  URIs. Its `client_name` is shown on the approval page and stored on the
-  sessions the grant issues.
+  URIs. The lookup returns its `client_name` for the approval page.
 
 Paths are relative to where you include `auth.router`:
 
@@ -421,7 +425,7 @@ def decide(
     if approve:
         decided = auth.approve_device_authorization(user_code, user_id=user.id)
     else:
-        decided = auth.deny_device_authorization(user_code, user_id=user.id)
+        decided = auth.deny_device_authorization(user_code)
     if not decided:
         raise HTTPException(400, "The code is unknown, expired or already used")
     return {"approved": approve}
@@ -458,6 +462,11 @@ still work; approve through the methods and issue tokens with a `token_issuer`.
   when the poll creates the session, since the user may be suspended in between.
   A refusal at approval leaves the request pending, so the user can sign in with
   another account and approve; one at the poll ends it with `access_denied`.
+- **A device login is not asked for a second factor.** With
+  [two-factor authentication](/docs/two-factor#which-sign-ins-are-challenged),
+  the approving session passed any second factor already, and the device has
+  nowhere to enter a code. The device's session can change 2FA settings only
+  after it reauthenticates.
 - **No code is stored in plaintext.** The state lives in `SecondaryStorage`
   under SHA-256 hashes of the codes, and every key expires with the request. The
   grant needs no table.

@@ -538,13 +538,14 @@ class CrossAuth:
             self._context, user_code, user_id=str(user_id)
         )
 
-    def deny_device_authorization(self, user_code: str, *, user_id: Any) -> bool:
+    def deny_device_authorization(self, user_code: str) -> bool:
         """Deny the request ``user_code`` belongs to; the device gets ``access_denied``.
 
-        Returns ``False``, and changes nothing, when no pending request has
-        that code, as for ``approve_device_authorization``.
+        Call it for a signed-in user, as you do the approval. Returns
+        ``False``, and changes nothing, when no pending request has that code,
+        as for ``approve_device_authorization``.
         """
-        return deny_device_authorization(self._context, user_code, user_id=str(user_id))
+        return deny_device_authorization(self._context, user_code)
 
     def sign_in_with_id_token(
         self,
@@ -791,6 +792,11 @@ class CrossAuth:
 
     @overload
     def before(
+        self, event: Literal["token.device_code"]
+    ) -> _HookDecorator[BeforeTokenDeviceCodeEvent, None]: ...
+
+    @overload
+    def before(
         self, event: Literal["mfa.factor.create"]
     ) -> _HookDecorator[BeforeMFAFactorCreateEvent, None]: ...
 
@@ -798,11 +804,6 @@ class CrossAuth:
     def before(
         self, event: Literal["mfa.factor.delete"]
     ) -> _HookDecorator[BeforeMFAFactorDeleteEvent, None]: ...
-
-    @overload
-    def before(
-        self, event: Literal["token.device_code"]
-    ) -> _HookDecorator[BeforeTokenDeviceCodeEvent, None]: ...
 
     def before(
         self, event: HookEventName
@@ -910,6 +911,11 @@ class CrossAuth:
 
     @overload
     def after(
+        self, event: Literal["token.device_code"]
+    ) -> _HookDecorator[AfterTokenDeviceCodeEvent, None]: ...
+
+    @overload
+    def after(
         self, event: Literal["mfa.challenge"]
     ) -> _HookDecorator[AfterMFAChallengeEvent, None]: ...
 
@@ -932,11 +938,6 @@ class CrossAuth:
     def after(
         self, event: Literal["mfa.recovery_codes.regenerate"]
     ) -> _HookDecorator[AfterMFARecoveryCodesRegenerateEvent, None]: ...
-
-    @overload
-    def after(
-        self, event: Literal["token.device_code"]
-    ) -> _HookDecorator[AfterTokenDeviceCodeEvent, None]: ...
 
     def after(
         self, event: HookEventName

@@ -57,7 +57,7 @@ from ._session import (
     clean_user_agent,
     request_metadata,
 )
-from ._session_routes import _hook_error, _json, _session_endpoint
+from ._session_routes import _hook_error, _json, _responses, _session_endpoint
 from ._storage import SecondaryStorage
 from .exceptions import CrossAuthException
 from .hooks import (
@@ -145,8 +145,8 @@ class _DeviceRequestData(BaseModel):
 
 
 class _Decision(BaseModel):
-    approved: bool
-    user_id: str
+    # The user who approved, or None for a denial.
+    user_id: str | None
 
 
 class _PollState(BaseModel):
@@ -256,12 +256,6 @@ def _form_value(request: HTTPRequest, name: str) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _code_error(error: str, description: str | None) -> Response:
-    # The device authorization endpoint answers errors as the token endpoint
-    # does (RFC 8628 section 3.2), hook errors included.
-    return Response.error(error, error_description=description)
-
-
 def _check_code_rewrite(
     original: BeforeDeviceCodeEvent, approved: BeforeDeviceCodeEvent
 ) -> None:
@@ -283,17 +277,19 @@ def request_device_authorization(request: HTTPRequest, context: Context) -> Resp
     device = _device_grant(context)
     client_id = _form_value(request, "client_id")
     if client_id is None:
-        return _code_error("invalid_request", "client_id is required")
+        return Response.error("invalid_request", "client_id is required")
     client = context.get_client(client_id)
     if client is None:
-        return _code_error("invalid_client", "Unknown client")
+        return Response.error("invalid_client", "Unknown client")
     scope = _form_value(request, "scope")
 
     event = BeforeDeviceCodeEvent(client_id=client_id, scope=scope, request=request)
     try:
         approved = context.hooks.run_before("device.code", event)
     except CrossAuthException as e:
-        return _code_error(e.error, e.error_description)
+        # Answered with a 400, as the token endpoint answers its hooks' errors
+        # (RFC 8628 section 3.2).
+        return Response.error(e.error, e.error_description)
     _check_code_rewrite(event, approved)
 
     now = datetime.now(tz=timezone.utc)
@@ -394,8 +390,11 @@ def _find_pending(context: Context, user_code: str) -> _PendingRequest | None:
     )
 
 
-def _decide(context: Context, pending: _PendingRequest, decision: _Decision) -> bool:
-    """Record ``decision`` unless another approval or denial got there first."""
+def _decide(context: Context, pending: _PendingRequest, user_id: str | None) -> bool:
+    """Record an approval for ``user_id``, or a denial for ``None``.
+
+    Returns False when another approval or denial got there first.
+    """
     storage = context.secondary_storage
     # The single-use step: of concurrent decisions, only the one that pops
     # the user code records anything.
@@ -406,7 +405,7 @@ def _decide(context: Context, pending: _PendingRequest, decision: _Decision) -> 
         return False
     storage.set(
         DECISION_KEY.format(hash=pending.device_hash),
-        decision.model_dump_json(),
+        _Decision(user_id=user_id).model_dump_json(),
         ttl=ttl,
     )
     return True
@@ -449,7 +448,7 @@ def approve_device_authorization(
             request=request,
         ),
     )
-    if not _decide(context, pending, _Decision(approved=True, user_id=user_id)):
+    if not _decide(context, pending, user_id):
         return False
     context.hooks.run_after(
         "device.approve",
@@ -462,18 +461,17 @@ def approve_device_authorization(
     return True
 
 
-def deny_device_authorization(
-    context: Context, user_code: str, *, user_id: str
-) -> bool:
+def deny_device_authorization(context: Context, user_code: str) -> bool:
     """Deny the request ``user_code`` belongs to; the device gets ``access_denied``.
 
     Returns False, and changes nothing, when no pending request has that
-    code. Denying grants nothing, so ``user_can_authenticate`` is not asked.
+    code. Denying grants nothing, so it needs no user and
+    ``user_can_authenticate`` is not asked.
     """
     pending = _find_pending(context, user_code)
     if pending is None:
         return False
-    return _decide(context, pending, _Decision(approved=False, user_id=user_id))
+    return _decide(context, pending, None)
 
 
 def _expired() -> CrossAuthException:
@@ -530,7 +528,6 @@ def redeem_device_code(
     ``invalid_client``. Only the first poll after the decision returns, so
     there is one session per approval.
     """
-    _device_grant(context)
     client = context.get_client(client_id)
     if client is None:
         raise CrossAuthException("invalid_client", "Unknown client")
@@ -573,7 +570,7 @@ def redeem_device_code(
         decision = _Decision.model_validate_json(raw_decision)
     except ValidationError:
         raise _expired() from None
-    if not decision.approved:
+    if decision.user_id is None:
         raise CrossAuthException("access_denied", "The user denied the request")
     return decision.user_id, _authorization(data, client)
 
@@ -638,19 +635,8 @@ def deny_device_route(
     body = _decision_body(request)
     if isinstance(body, Response):
         return body
-    denied = deny_device_authorization(
-        context, body.user_code, user_id=str(current.record.user_id)
-    )
+    denied = deny_device_authorization(context, body.user_code)
     return Response(status_code=204) if denied else _not_found()
-
-
-def _responses(descriptions: dict[str, str]) -> dict[str, Any]:
-    return {
-        "responses": {
-            status: {"description": description}
-            for status, description in descriptions.items()
-        }
-    }
 
 
 _DECISION_BODY: dict[str, Any] = {

@@ -147,8 +147,7 @@ class Session(AbstractBaseSession):
     # The OAuth client a bearer token was issued to; null for a browser
     # session.
     client_id = models.CharField(max_length=255, null=True, blank=True)
-    # Kept because Cross Auth's session records have one. The token view
-    # gives it no value: an OAuthClient has no name.
+    # The client's client_name, when it has one.
     client_name = models.CharField(max_length=255, null=True, blank=True)
     # Set when a session that signed a user in ends before it expires: a
     # logout or a revocation. The row stays until it would have expired, with

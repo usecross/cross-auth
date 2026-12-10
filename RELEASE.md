@@ -36,12 +36,13 @@ oauth_server = OAuthServer(
   `auth.approve_device_authorization()` and `auth.deny_device_authorization()`.
 - The session is created when the device polls, through the `login` hooks and
   with `login_method="device"`. `user_can_authenticate` is asked when the user
-  approves and again then.
+  approves and again then. With two-factor authentication, the default rule does
+  not challenge the device: the approving session passed any second factor.
 - New hooks: `device.code`, whose before hook can attach metadata the approval
   page reads back, `device.approve`, and `token.device_code`.
-- `OAuthClient` gains an optional `client_name`, which the grant shows on the
-  approval page and stores on its sessions. `TokenIssueRequest.grant_type` can
-  be `"device_code"`.
+- `OAuthClient` gains an optional `client_name`. `/token` stores it on the
+  sessions it creates, for every grant, and the approval page gets it from the
+  lookup. `TokenIssueRequest.grant_type` can be `"device_code"`.
 - The state lives in `SecondaryStorage`, under hashes of the codes, so there is
   nothing to migrate.
 

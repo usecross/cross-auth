@@ -166,9 +166,10 @@ concurrent approvals and denials only one returns `True`. Raises
 [`device.approve`](/docs/hooks#deviceapprove) before hook, and the request stays
 pending. The session is created when the device next polls `/token`.
 
-### `deny_device_authorization(user_code, user_id=...)`
+### `deny_device_authorization(user_code)`
 
-Denies the request, so the device's next poll gets `access_denied`. Returns as
+Denies the request, so the device's next poll gets `access_denied`. Call it for
+a signed-in user, as you do the approval. Returns as
 `approve_device_authorization` does.
 
 The device methods need `OAuthServer(device=DeviceGrant(...))` and raise

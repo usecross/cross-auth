@@ -20,12 +20,12 @@ HookEventName: TypeAlias = Literal[
     "device.approve",
     "token.password",
     "token.authorization_code",
+    "token.device_code",
     "mfa.challenge",
     "mfa.verify",
     "mfa.factor.create",
     "mfa.factor.delete",
     "mfa.recovery_codes.regenerate",
-    "token.device_code",
 ]
 
 _ALL_EVENT_NAMES: frozenset[str] = frozenset(get_args(HookEventName))

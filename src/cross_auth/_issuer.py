@@ -532,8 +532,7 @@ class Issuer:
                     scope=authorization.scope,
                     http_request=http_request,
                     login_method="device",
-                ),
-                client_name=authorization.client_name,
+                )
             )
         except CrossAuthException as e:
             return self._error_response(e.error, e.error_description)
@@ -552,9 +551,7 @@ class Issuer:
 
         return _token_success(token_data)
 
-    def routes(
-        self, *, password_grant: bool, device_grant: bool = False
-    ) -> list[Route]:
+    def routes(self, *, password_grant: bool, device_grant: bool) -> list[Route]:
         # The route reads its own form, so FastAPI adds no components for these
         # models: inline them so the schema resolves without extra_schemas.
         code_grant = AuthorizationCodeGrantRequest.model_json_schema()

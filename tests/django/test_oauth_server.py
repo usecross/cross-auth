@@ -332,6 +332,15 @@ class TestAuthorize:
         assert response.status_code == 200
         assert row_of(response.json()["access_token"]).client_id == "native"
 
+    def test_a_token_stores_its_clients_name(self, google: FakeGoogle) -> None:
+        clients.clients["spa"] = clients.clients["spa"].model_copy(
+            update={"client_name": "Example App"}
+        )
+
+        session = row_of(token_for(google))
+
+        assert (session.client_id, session.client_name) == ("spa", "Example App")
+
 
 class TestCallback:
     def test_sends_the_browser_to_the_client_with_a_code(
