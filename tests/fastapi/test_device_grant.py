@@ -263,6 +263,8 @@ def wait(clock: time_machine.Traveller, seconds: int = 5) -> None:
         {"verification_uri": "ftp://example.com/device"},
         {"verification_uri": "https://:443/device"},
         {"verification_uri": "https://example.com/device#code"},
+        {"verification_uri": "https://example.com/device#"},
+        {"verification_uri": "https://example.com/device?user_code=BCDF-GHJK"},
         {"verification_uri": VERIFICATION_URI, "expires_in": 0},
         {"verification_uri": VERIFICATION_URI, "interval": -5},
         {"verification_uri": VERIFICATION_URI, "interval": True},
@@ -474,9 +476,13 @@ def test_the_lookup_needs_a_signed_in_user(
 def test_user_codes_ignore_case_and_separators(
     auth: CrossAuth, device: TestClient, typed: Callable[[str], str]
 ) -> None:
-    codes = start(device)
+    start(device, scope="another pending request")
+    codes = start(device, scope="this one")
 
-    assert auth.get_device_authorization(typed(codes["user_code"])) is not None
+    found = auth.get_device_authorization(typed(codes["user_code"]))
+
+    assert found is not None
+    assert found.scope == "this one"
 
 
 @pytest.mark.parametrize(

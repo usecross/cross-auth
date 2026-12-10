@@ -521,10 +521,10 @@ for a refused user.
 `request.login_method` says how the user signed in: the provider id (such as
 `"github"`) for the authorization code grant, `"password"` for the password
 grant, and `"device"` for the device code grant, as approved by the `login`
-before hooks, which may replace it. The provider travels inside the
-authorization code, so it is `None` for a code issued by a version of Cross-Auth
-that did not record it. An issuer can carry it in the credential it mints, for
-example as a claim:
+before hooks, which may replace it (except `"device"` with two-factor
+authentication on). The provider travels inside the authorization code, so it is
+`None` for a code issued by a version of Cross-Auth that did not record it. An
+issuer can carry it in the credential it mints, for example as a claim:
 
 ```python
 def issue_token(request: TokenIssueRequest) -> tuple[str, int]:

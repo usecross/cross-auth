@@ -168,7 +168,8 @@ when Cross-Auth does not store that session. Raises `CrossAuthException` for a
 `session_id` that is not an active session of the user, for a user
 `user_can_authenticate` refuses, or from a
 [`device.approve`](/docs/hooks#deviceapprove) before hook, and the request stays
-pending. The session is created when the device next polls `/token`.
+pending. The session is created when the device's poll of `/token` collects the
+approval.
 
 ### `deny_device_authorization(user_code)`
 

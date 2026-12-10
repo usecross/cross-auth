@@ -148,6 +148,13 @@ auth = CrossAuth(
 The device authorization grant cannot ask for a code: a rule that returns `True`
 for a `"device"` login ends the device's poll with `mfa_required`.
 
+Approving a device does not check how the approving session signed in. Sessions
+from before the user turned 2FA on are revoked by default when they do (see
+[Turning 2FA on and off](#turning-2fa-on-and-off)); if you keep them, or let
+device sessions approve other devices, a
+[`device.approve`](/docs/hooks#deviceapprove) before hook can refuse a
+`session_record` whose `mfa_method` is `None`.
+
 With 2FA on, a sign-in for a user your accounts storage does not return is
 refused with `access_denied` (403): neither rule can be asked about them.
 

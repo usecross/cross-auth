@@ -1,7 +1,7 @@
 """The opt-in OAuth server component."""
 
 from dataclasses import dataclass
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from ._clients import ClientResolver
 from ._tokens import TokenIssuer
@@ -26,8 +26,13 @@ class DeviceGrant:
         parsed = urlsplit(self.verification_uri)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise ValueError("DeviceGrant.verification_uri must be an absolute URL")
-        if parsed.fragment:
+        if "#" in self.verification_uri:
             raise ValueError("DeviceGrant.verification_uri must not have a fragment")
+        if "user_code" in parse_qs(parsed.query, keep_blank_values=True):
+            # verification_uri_complete adds it, and a page would read two.
+            raise ValueError(
+                "DeviceGrant.verification_uri must not have a user_code parameter"
+            )
         for name, value in (
             ("expires_in", self.expires_in),
             ("interval", self.interval),
