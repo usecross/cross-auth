@@ -29,6 +29,7 @@ from sqlmodel import Field, Session, SQLModel, create_engine, select
 from cross_web import Response as CrossWebResponse
 
 from cross_auth import (
+    DeviceGrant,
     MFAConfig,
     OAuth2Provider,
     OAuthClient,
@@ -1291,6 +1292,81 @@ def test_a_rule_of_your_own_decides_for_device_logins_too(
 
     with pytest.raises(MFARequired):
         strict.issue_session_token("test", login_method="device")
+
+
+DEVICE_OAUTH_SERVER = replace(
+    APP_OAUTH_SERVER, device=DeviceGrant(verification_uri="https://example.com/device")
+)
+_DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
+
+
+def _poll_approved_device(auth: CrossAuth) -> Any:
+    """Run the device grant for the test user up to the poll after the approval."""
+    with app_for(auth) as device:
+        codes = device.post("/device/code", data={"client_id": "app-client"}).json()
+        assert auth.approve_device_authorization(
+            codes["user_code"], user_id="test", session_id=None
+        )
+        return device.post(
+            "/token",
+            data={
+                "grant_type": _DEVICE_GRANT,
+                "client_id": "app-client",
+                "device_code": codes["device_code"],
+            },
+        )
+
+
+def test_the_device_grant_is_not_challenged(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+    enrolled: tuple[str, list[str]],
+) -> None:
+    auth = make_auth(
+        engine,
+        secondary_storage,
+        accounts_storage,
+        session_storage,
+        fake_provider,
+        oauth_server=DEVICE_OAUTH_SERVER,
+    )
+
+    response = _poll_approved_device(auth)
+
+    assert response.status_code == 200, response.text
+    record = newest(session_storage)
+    assert (record.login_method, record.mfa_method) == ("device", None)
+
+
+def test_a_rule_that_challenges_device_logins_refuses_the_device_grant(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+    enrolled: tuple[str, list[str]],
+) -> None:
+    """The device has nowhere to enter a code, so the poll ends the request."""
+    strict = make_auth(
+        engine,
+        secondary_storage,
+        accounts_storage,
+        session_storage,
+        fake_provider,
+        oauth_server=DEVICE_OAUTH_SERVER,
+        requires_mfa=lambda user, login_method: True,
+    )
+    sessions = len(session_storage.records)
+
+    response = _poll_approved_device(strict)
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "mfa_required"
+    assert "mfa_token" not in response.json()
+    assert len(session_storage.records) == sessions
 
 
 # Recent authentication in a device login's session ---------------------------

@@ -311,11 +311,17 @@ class Context:
         return issued.token, issued.expires_in
 
     def issue_token_result(
-        self, request: TokenIssueRequest, *, after_issue: AfterIssue | None = None
+        self,
+        request: TokenIssueRequest,
+        *,
+        after_issue: AfterIssue | None = None,
+        client_name: str | None = None,
     ) -> IssuedToken:
         """Issue a bearer credential together with its actual commit scheduler.
 
-        ``after_issue`` is as for ``run_login``.
+        ``after_issue`` is as for ``run_login``. ``client_name`` is the
+        registered client's name, from a grant that looked the client up: a
+        new session stores it with the client ID.
         """
         token_issuer = (
             None if self.oauth_server is None else self.oauth_server.token_issuer
@@ -351,16 +357,19 @@ class Context:
                 "The token endpoint requires token_issuer or session_storage",
             )
 
+        metadata: SessionMetadata = {
+            "client_id": request.client_id,
+            **request_metadata(request.http_request, self.session_config),
+        }
+        if client_name is not None:
+            metadata["client_name"] = client_name
         session_token, _, expires_in = issue_bearer_session(
             request.user_id,
             hooks=self.hooks,
             session_storage=session_storage,
             session_config=self.session_config,
             check_user=self.check_user_id_can_authenticate,
-            metadata={
-                "client_id": request.client_id,
-                **request_metadata(request.http_request, self.session_config),
-            },
+            metadata=metadata,
             login_method=request.login_method,
             mfa=self.mfa,
             mfa_method=request.mfa_method,

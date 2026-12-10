@@ -148,3 +148,35 @@ end the user's sign-ins that are waiting for their code (see
 Session methods require `session_storage` to be configured. `auth.router` serves
 the caller's own sessions over HTTP with the same storage; see
 [List and Revoke Sessions](/docs/session-authentication#list-and-revoke-sessions).
+
+### `get_device_authorization(user_code)`
+
+Returns the pending device authorization request `user_code` belongs to, as a
+`DeviceAuthorization` (`client_id`, `client_name`, `scope`, `ip`, `user_agent`,
+`metadata`, `created_at`, `expires_at`), or `None` for an unknown or expired
+code, one already approved or denied, and one whose client `get_client` no
+longer returns. Case and separators in `user_code` are ignored.
+
+### `approve_device_authorization(user_code, user_id=..., session_id=...)`
+
+Approves the request for `user_id` and returns `True`, or returns `False` and
+changes nothing in the cases `get_device_authorization` returns `None`. Of
+concurrent approvals and denials only one returns `True`. `session_id` is the
+session the user approves from: the approval ends with it, so the device's poll
+gets `access_denied` once that session is revoked or expired. Pass `None` only
+when Cross-Auth does not store that session. Raises `CrossAuthException` for a
+`session_id` that is not an active session of the user, for a user
+`user_can_authenticate` refuses, or from a
+[`device.approve`](/docs/hooks#deviceapprove) before hook, and the request stays
+pending. The session, or your `token_issuer`'s credential, is created when the
+device's poll of `/token` collects the approval.
+
+### `deny_device_authorization(user_code)`
+
+Denies the request, so the poll that collects the denial gets `access_denied`.
+Call it for a signed-in user, as you do the approval. Returns as
+`approve_device_authorization` does.
+
+The device methods need `OAuthServer(device=DeviceGrant(...))` and raise
+`RuntimeError` without it; see
+[Device Authorization Grant](/docs/oauth#device-authorization-grant).

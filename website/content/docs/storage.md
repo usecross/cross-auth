@@ -505,12 +505,13 @@ and check expiry itself. The example app's `MemorySecondaryStorage`
 (`examples/fastapi/main.py`) shows the pattern.
 
 **`pop` and `increment` must be atomic.** `pop` returns a value to one caller
-only. `increment` adds one to a counter and returns the new count; a missing or
-expired counter starts at 1 and expires `ttl` seconds later, and counting does
-not extend it. Two requests that count at the same moment must get different
-counts: two-factor authentication uses it to limit
-[reauthentication attempts](/docs/two-factor#turning-2fa-on-and-off), and the
-expiry is what ends the lockout. `RedisStorage` runs `INCR` and the first
+only: that is what makes authorization codes, link codes, and the device grant's
+approvals and tokens single use. `increment` adds one to a counter and returns
+the new count; a missing or expired counter starts at 1 and expires `ttl`
+seconds later, and counting does not extend it. Two requests that count at the
+same moment must get different counts: two-factor authentication uses it to
+limit [reauthentication attempts](/docs/two-factor#turning-2fa-on-and-off), and
+the expiry is what ends the lockout. `RedisStorage` runs `INCR` and the first
 `EXPIRE` in one script, which also works on Redis Cluster.
 
 ### Connection ownership and migration

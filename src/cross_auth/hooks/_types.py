@@ -16,8 +16,11 @@ HookEventName: TypeAlias = Literal[
     "oauth.link",
     "oauth.finalize_link",
     "oauth.disconnect",
+    "device.code",
+    "device.approve",
     "token.password",
     "token.authorization_code",
+    "token.device_code",
     "mfa.challenge",
     "mfa.verify",
     "mfa.factor.create",
@@ -38,5 +41,6 @@ _RETURNABLE_BEFORE_EVENT_NAMES: frozenset[str] = frozenset(
         "oauth.callback",
         "oauth.id_token",
         "oauth.finalize_link",
+        "device.code",
     }
 )

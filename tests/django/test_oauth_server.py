@@ -332,6 +332,15 @@ class TestAuthorize:
         assert response.status_code == 200
         assert row_of(response.json()["access_token"]).client_id == "native"
 
+    def test_a_token_stores_its_clients_name(self, google: FakeGoogle) -> None:
+        clients.clients["spa"] = clients.clients["spa"].model_copy(
+            update={"client_name": "Example App"}
+        )
+
+        session = row_of(token_for(google))
+
+        assert (session.client_id, session.client_name) == ("spa", "Example App")
+
 
 class TestCallback:
     def test_sends_the_browser_to_the_client_with_a_code(
@@ -685,6 +694,21 @@ class TestToken:
 
         assert response.status_code == 400
         assert error_of(response)["error"] == "unsupported_grant_type"
+        assert Session.objects.count() == 0
+
+    def test_the_device_grant_is_not_offered(self) -> None:
+        # The Django integration has no device authorization views yet, so
+        # its token view refuses the grant before reading the rest of the form.
+        response = post_token(
+            {
+                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                "client_id": "spa",
+            }
+        )
+
+        assert response.status_code == 400
+        assert error_of(response)["error"] == "unsupported_grant_type"
+        assert ExpiringValue.objects.count() == 0
         assert Session.objects.count() == 0
 
     def test_a_user_deactivated_before_the_exchange_gets_no_token(

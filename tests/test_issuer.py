@@ -37,7 +37,7 @@ class RecordingHasher:
 
 
 def test_issuer(issuer: Issuer):
-    (token_route,) = issuer.routes(password_grant=False)
+    (token_route,) = issuer.routes(password_grant=False, device_grant=False)
 
     assert token_route.path == "/token"
     assert token_route.methods == ["POST"]
@@ -298,6 +298,33 @@ def test_returns_opaque_session_token_if_code_is_valid(
             }
         ]
     )
+
+
+def test_the_session_stores_the_client_name(
+    issuer: Issuer,
+    context: Context,
+    valid_code: str,
+    session_storage: MemorySessionStorage,
+):
+    named = TEST_CLIENTS["test"].model_copy(update={"client_name": "Example App"})
+    context.oauth_server = OAuthServer(get_client={"test": named}.get)
+
+    response = issuer.token(
+        HTTPRequest.from_form_data(
+            data={
+                "grant_type": "authorization_code",
+                "client_id": "test",
+                "code": valid_code,
+                "redirect_uri": "http://valid-frontend.com/callback",
+                "code_verifier": "test",
+            }
+        ),
+        context,
+    )
+
+    assert response.status_code == 200
+    (record,) = session_storage.records.values()
+    assert record.client_name == "Example App"
 
 
 def test_authorization_code_grant_uses_token_issuer_without_session_storage(

@@ -650,8 +650,8 @@ last set, which for a browser session is each time Django saves it. `revoked_at`
 is set when a session of either kind ends before it expires, as described above.
 `token_hash`, `client_id` and `client_name` are empty for a browser session:
 they belong to the bearer tokens of the
-[OAuth server](#sign-in-for-spa-and-native-clients), which leaves `client_name`
-empty too.
+[OAuth server](#sign-in-for-spa-and-native-clients), and `client_name` is set
+only for a client that has one.
 
 ### List and revoke sessions
 
@@ -1089,9 +1089,11 @@ that have a `flow` argument get `"authorize"` as its value; `before_login` and
 ### Not in the Django integration yet
 
 The [FastAPI integration's OAuth server](/docs/oauth) can also connect another
-provider from a signed-in client, list and revoke sessions over JSON, and mint
-tokens with your own issuer. The Django integration does not have these yet. The
-deprecated password grant is not offered.
+provider from a signed-in client, list and revoke sessions over JSON, mint
+tokens with your own issuer, and sign in CLIs with the
+[device authorization grant](/docs/oauth#device-authorization-grant). The Django
+integration does not have these yet: its token view answers the device grant
+with `unsupported_grant_type`. The deprecated password grant is not offered.
 
 ## Provider tokens
 
