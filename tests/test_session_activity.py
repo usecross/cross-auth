@@ -233,7 +233,7 @@ def test_custom_user_resolver_records_activity(
 ):
     auth = CrossAuth(
         providers=[],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         get_user_from_request=lambda request: accounts_storage.find_user_by_id("test"),
@@ -268,7 +268,7 @@ def test_activity_interval_accepts_none_or_up_to_a_year(
 ):
     CrossAuth(
         providers=[],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         config={"session": {"activity_interval": value}},
@@ -284,7 +284,7 @@ def test_invalid_activity_interval_is_refused(
     with pytest.raises(ValueError, match=r"\['activity_interval'\] must be None"):
         CrossAuth(
             providers=[],
-            storage=secondary_storage,
+            secondary_storage=secondary_storage,
             accounts_storage=accounts_storage,
             session_storage=session_storage,
             config={"session": {"activity_interval": value}},

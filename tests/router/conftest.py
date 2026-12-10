@@ -92,7 +92,7 @@ LINK_CODE_VERIFIER = "test"
 
 def _build_auth(
     *,
-    storage: SecondaryStorage,
+    secondary_storage: SecondaryStorage,
     accounts_storage: AccountsStorage,
     session_storage: SessionStorage,
     providers: list[OAuth2Provider],
@@ -106,7 +106,7 @@ def _build_auth(
         config = {"session": {"cookies": {"auth": True}}}
     return CrossAuth(
         providers=providers,
-        storage=storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         config=config,
@@ -126,7 +126,7 @@ def auth(
     fake_provider: FakeProvider,
 ) -> CrossAuth:
     return _build_auth(
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         providers=[fake_provider],
@@ -143,7 +143,7 @@ def build_auth(
 ):
     def _make(**overrides: Any) -> CrossAuth:
         kwargs: dict[str, Any] = {
-            "storage": secondary_storage,
+            "secondary_storage": secondary_storage,
             "accounts_storage": accounts_storage,
             "session_storage": session_storage,
             "providers": [fake_provider],

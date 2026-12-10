@@ -44,6 +44,12 @@ from .hooks import (
 logger = logging.getLogger(__name__)
 
 
+# Decides whether this sign-in needs 2FA, from the user and the sign-in's
+# login_method. Returning True for a user without a factor makes the sign-in
+# wait while they set one up.
+RequiresMFA = Callable[[User, str | None], bool]
+
+
 class MFAConfig(TypedDict, total=False):
     """``config["mfa"]``: two-factor authentication settings."""
 
@@ -77,6 +83,9 @@ class MFAConfig(TypedDict, total=False):
     totp_tolerance: int
     # Whether provider sign-ins (Google, GitHub, ...) need 2FA. Default True.
     require_for_providers: bool
+    # Your own rule for which sign-ins need 2FA. It then decides alone, in
+    # place of the default rule and ``require_for_providers``.
+    requires_mfa: RequiresMFA | None
     # Allow users whose email is unverified to turn on 2FA. Default False.
     allow_unverified_email: bool
     # Name of the cookie a browser sign-in keeps its challenge in.
@@ -107,10 +116,6 @@ _DEFAULTS: dict[str, Any] = {
     "allow_unverified_email": False,
     "challenge_cookie": "mfa_challenge",
 }
-
-# Decides whether this sign-in needs 2FA. Returning True for a user without a
-# factor makes the sign-in wait while they set one up.
-RequiresMFA = Callable[[User, str | None], bool]
 
 # The login_method of a device a user approves from a browser where they are
 # signed in, such as a CLI in the device authorization flow (RFC 8628). The
@@ -401,6 +406,38 @@ class ReauthenticationRequired(CrossAuthException):
         self.methods = methods
 
 
+class SecondFactorRequired(CrossAuthException):
+    """``check_sign_in``'s answer for a sign-in that needs a second factor.
+
+    Cross Auth's own. The layer that started the sign-in catches it and stores
+    a challenge with ``start_challenge``, which returns the ``MFARequired``
+    that applications see. It has ``MFARequired``'s error, description and
+    status, so a handler of ``CrossAuthException`` answers the two alike.
+    """
+
+    def __init__(
+        self,
+        *,
+        user_id: str,
+        login_method: str | None,
+        methods: list[str],
+        revoked_marker: str | None,
+        enrollment_required: bool,
+    ) -> None:
+        super().__init__(
+            "mfa_required",
+            "This sign-in needs a second factor",
+            status_code=401,
+        )
+        self.user_id = user_id
+        self.login_method = login_method
+        self.methods = methods
+        # The user's 2FA revocation marker when the first factor passed,
+        # which the challenge keeps.
+        self.revoked_marker = revoked_marker
+        self.enrollment_required = enrollment_required
+
+
 def _invalid_code() -> CrossAuthException:
     return CrossAuthException("invalid_code", "The code is not correct")
 
@@ -445,6 +482,9 @@ def resolve_config(config: MFAConfig) -> dict[str, Any]:
     for key in ("require_for_providers", "allow_unverified_email"):
         if not isinstance(resolved[key], bool):
             raise ValueError(f"config['mfa']['{key}'] must be a bool")
+    requires_mfa = resolved.get("requires_mfa")
+    if requires_mfa is not None and not callable(requires_mfa):
+        raise ValueError("config['mfa']['requires_mfa'] must be a function")
     _Cipher(config)
     return resolved
 
@@ -461,7 +501,6 @@ class MFA:
         accounts_storage: AccountsStorage,
         hooks: HookRegistry,
         provider_ids: frozenset[str] = frozenset(),
-        requires_mfa: RequiresMFA | None = None,
         password_hasher: PasswordHasher = DEFAULT_PASSWORD_HASHER,
         verify_password: PasswordVerifier | None = None,
         has_password: UserPredicate | None = None,
@@ -475,7 +514,7 @@ class MFA:
         self.accounts_storage = accounts_storage
         self.hooks = hooks
         self.provider_ids = provider_ids
-        self.requires_mfa = requires_mfa
+        self.requires_mfa: RequiresMFA | None = self.config.get("requires_mfa")
         # Reauthenticating checks a password with the hasher sign-in uses, so
         # an application that changes it needs nothing else for 2FA. A
         # framework that checks passwords itself, as Django does, passes its own.
@@ -533,7 +572,7 @@ class MFA:
             )
 
     def check_sign_in(self, user_id: str, login_method: str | None) -> None:
-        """Raise ``MFARequired`` (without a challenge) if this sign-in needs 2FA.
+        """Raise ``SecondFactorRequired`` if this sign-in needs 2FA.
 
         A user the accounts storage does not return is refused: neither rule
         can be asked about them, and the caller's ``user_can_authenticate``
@@ -563,7 +602,7 @@ class MFA:
             )
         if not required:
             return
-        raise MFARequired(
+        raise SecondFactorRequired(
             user_id=user_id,
             login_method=login_method,
             methods=self.methods(user.id, factors),
@@ -577,13 +616,18 @@ class MFA:
         )
 
     def start_challenge(
-        self, required: MFARequired, *, kind: ChallengeKind, data: dict[str, Any]
+        self,
+        required: SecondFactorRequired | MFARequired,
+        *,
+        kind: ChallengeKind,
+        data: dict[str, Any],
     ) -> MFARequired:
         """Store a challenge for ``required`` and return it with its token.
 
         ``required`` comes from ``check_sign_in``, whose revocation marker the
-        challenge keeps. One built elsewhere has none, so a revocation whose
-        marker is still stored ends it: it fails closed.
+        challenge keeps. An ``MFARequired`` (a ``token_issuer`` that signed in
+        through ``CrossAuth``) has none, so a revocation whose marker is still
+        stored ends its challenge: it fails closed.
         """
         token = secrets.token_urlsafe(32)
         ttl = self.challenge_ttl
@@ -596,7 +640,11 @@ class MFA:
             attempts_left=self.config["max_attempts"],
             started_at=now,
             expires_at=now + timedelta(seconds=ttl),
-            revoked_marker=required.revoked_marker,
+            revoked_marker=(
+                required.revoked_marker
+                if isinstance(required, SecondFactorRequired)
+                else None
+            ),
             enrollment=required.enrollment_required,
         )
         self.secondary_storage.set(

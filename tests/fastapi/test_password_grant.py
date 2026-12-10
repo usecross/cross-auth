@@ -50,7 +50,7 @@ def _auth(
 ) -> CrossAuth:
     return CrossAuth(
         providers=[],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         oauth_server=oauth_server,
@@ -288,7 +288,7 @@ def test_password_grant_is_not_a_constructor_argument(
     with pytest.raises(TypeError, match="password_grant"):
         CrossAuth(
             providers=[],
-            storage=secondary_storage,
+            secondary_storage=secondary_storage,
             accounts_storage=accounts_storage,
             **removed,
         )

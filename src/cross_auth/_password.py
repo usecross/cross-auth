@@ -111,11 +111,6 @@ class BcryptPasswordHasher:
 DEFAULT_PASSWORD_HASHER = BcryptPasswordHasher()
 
 
-def hash_password(password: str) -> str:
-    """Return a hash of ``password`` made by the default bcrypt hasher."""
-    return DEFAULT_PASSWORD_HASHER.hash(password)
-
-
 @dataclass
 class _HasherState:
     """What Cross-Auth keeps about a hasher it has checked passwords with."""

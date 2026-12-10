@@ -61,7 +61,7 @@ from cross_auth._config import Config
 from cross_auth._context import Context
 from cross_auth._issuer import Issuer
 from cross_auth._login import require_immediate_commit, run_login
-from cross_auth._mfa import MFA
+from cross_auth._mfa import MFA, RequiresMFA
 from cross_auth._oauth_server import OAuthServer
 from cross_auth._session import sign_in_refused
 from cross_auth._storage import CommitCallback, SocialAccount, User
@@ -92,7 +92,7 @@ from cross_auth.utils._response import Response as FlowResponse
 
 from . import models, signals
 from .backends import BACKEND, CrossAuthBackend
-from .conf import CrossAuthSettings, get_settings
+from .conf import CrossAuthSettings, MFASettings, get_settings
 from .sessions import LOGIN_METHOD_SESSION_KEY, MFA_METHOD_SESSION_KEY, SessionStore
 from .storage import (
     DjangoAccountsStorage,
@@ -448,9 +448,9 @@ class DjangoLogin:
     """Completes a verified provider sign-in with ``django.contrib.auth``.
 
     With 2FA on (``mfa``), a user who needs a second factor is not logged in:
-    ``run_login`` raises ``MFARequired`` and the callback sends the browser
-    to the verify view, which logs in with ``mfa_method`` once the code
-    checks out.
+    ``run_login`` raises ``SecondFactorRequired`` and the callback sends the
+    browser to the verify view, which logs in with ``mfa_method`` once the
+    code checks out.
     """
 
     def __init__(self, request: HttpRequest, *, mfa: MFA | None = None) -> None:
@@ -673,9 +673,8 @@ def _mfa_signal_hooks(hooks: HookRegistry, request: HttpRequest) -> None:
     hooks.register_after("mfa.recovery_codes.regenerate", regenerated)
 
 
-def _requires_mfa(conf: CrossAuthSettings) -> Callable[[User, str | None], bool] | None:
-    assert conf.mfa is not None
-    rule = conf.mfa.requires_mfa
+def _requires_mfa(conf: MFASettings) -> RequiresMFA | None:
+    rule = conf.requires_mfa
     if rule is None:
         return None
     return lambda user, login_method: bool(rule(_native(user), login_method))
@@ -706,6 +705,7 @@ def _context(
         aliases.add(mfa_storage.alias)
         config["mfa"] = {
             **conf.mfa.config,
+            "requires_mfa": _requires_mfa(conf.mfa),
             "verify_url": mfa_verify_url(conf),
             **(
                 {} if conf.mfa.custom_encryption else {"secret_keys": mfa_secret_keys()}
@@ -730,7 +730,6 @@ def _context(
         oauth_server=oauth_server,
         user_can_authenticate=_may_sign_in,
         mfa_storage=mfa_storage,
-        requires_mfa=None if conf.mfa is None else _requires_mfa(conf),
         provider_ids=frozenset(conf.providers),
         mfa_password_verifier=_check_password,
         mfa_has_password=_has_password,

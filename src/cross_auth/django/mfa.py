@@ -82,12 +82,13 @@ from cross_auth._mfa import (
     Challenge,
     ChallengeKind,
     MFAStatus,
+    SecondFactorRequired,
     TotpConfirmation,
     TotpEnrollment,
     invalid_challenge,
 )
 from cross_auth._mfa_flow import MFASession, PendingMFA
-from cross_auth.exceptions import CrossAuthException, MFARequired
+from cross_auth.exceptions import CrossAuthException
 from cross_auth.hooks import HookRegistry
 from cross_auth.utils._response import Response as FlowResponse
 
@@ -241,9 +242,8 @@ def _guard(
             # anonymous, that would go to whoever logs in next in this
             # browser: login() only empties a session that has a user.
             session.flush()
-        if isinstance(stopped, MFARequired):
+        if isinstance(stopped, SecondFactorRequired):
             started = mfa.start_challenge(stopped, kind="framework", data=data)
-            assert started.challenge is not None
             pending = _Pending(
                 challenge=started.challenge,
                 methods=started.methods,

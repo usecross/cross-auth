@@ -171,7 +171,7 @@ def test_auth_router_routes(
 def test_oauth_server_is_off_by_default(secondary_storage, accounts_storage, providers):
     auth = CrossAuth(
         providers=providers,
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
     )
     router = AuthRouter(
@@ -201,7 +201,7 @@ def test_oauth_server_options_are_not_constructor_arguments(
     with pytest.raises(TypeError, match=name):
         CrossAuth(
             providers=[],
-            storage=secondary_storage,
+            secondary_storage=secondary_storage,
             accounts_storage=accounts_storage,
             **removed,
         )
@@ -221,7 +221,7 @@ def test_oauth_server_is_not_a_flag(secondary_storage, accounts_storage, value):
     with pytest.raises(TypeError, match="OAuthServer"):
         CrossAuth(
             providers=[],
-            storage=secondary_storage,
+            secondary_storage=secondary_storage,
             accounts_storage=accounts_storage,
             oauth_server=flag,
         )
@@ -305,7 +305,7 @@ def test_openapi_without_oauth_server_is_self_contained(
 ):
     auth = CrossAuth(
         providers=providers,
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         config={"session": {"cookies": {"auth": True}}},
@@ -499,7 +499,7 @@ def social_only(
 ) -> CrossAuth:
     return CrossAuth(
         providers=[GoogleProvider(client_id=CLIENT_ID, client_secret="secret")],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         config={"session": {"cookies": {"auth": True, "secure": False}}},

@@ -59,7 +59,7 @@ def _make_auth(
 ) -> CrossAuth:
     return CrossAuth(
         providers=[],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         **kwargs,
@@ -683,7 +683,9 @@ def test_routes_are_not_mounted_without_session_storage(
     secondary_storage: SecondaryStorage, accounts_storage: AccountsStorage
 ):
     auth = CrossAuth(
-        providers=[], storage=secondary_storage, accounts_storage=accounts_storage
+        providers=[],
+        secondary_storage=secondary_storage,
+        accounts_storage=accounts_storage,
     )
 
     with _client(auth) as client:

@@ -27,7 +27,7 @@ from cross_auth.fastapi import CrossAuth
 
 auth = CrossAuth(
     providers=[],
-    storage=secondary_storage,
+    secondary_storage=secondary_storage,
     accounts_storage=accounts_storage,
     session_storage=session_storage,
 )

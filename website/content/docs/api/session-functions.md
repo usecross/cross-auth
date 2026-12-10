@@ -9,8 +9,10 @@ section: API Reference
 
 The FastAPI `CrossAuth` class provides these public methods for session
 management. See [Session Authentication](/docs/session-authentication) for usage
-examples. They are the supported way to create, read and end sessions: each
-applies `user_can_authenticate`, two-factor authentication and the hooks.
+examples. They are the supported way to create, read and end sessions. The
+methods that sign a user in (`login`, `issue_session_token` and
+`sign_in_with_id_token`) apply `user_can_authenticate`, two-factor
+authentication and the `login` hooks.
 
 ### `CrossAuth(..., user_can_authenticate=...)`
 

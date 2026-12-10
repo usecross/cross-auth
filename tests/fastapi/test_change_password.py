@@ -56,7 +56,7 @@ def _auth(
     kwargs.setdefault("config", {"session": {"cookies": {"secure": False}}})
     return CrossAuth(
         providers=[],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         **kwargs,

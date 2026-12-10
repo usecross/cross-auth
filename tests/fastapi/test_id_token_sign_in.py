@@ -82,7 +82,7 @@ def _make_auth(
 ) -> CrossAuth:
     return CrossAuth(
         providers=[provider],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         **kwargs,
     )

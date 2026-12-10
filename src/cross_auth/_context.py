@@ -7,7 +7,7 @@ from ._clients import OAuthClient
 from ._config import Config
 from ._email import normalize_email as _default_normalize_email
 from ._login import AfterIssue, issue_bearer_session, run_login, run_now
-from ._mfa import MFA, PasswordVerifier, RequiresMFA, UserPredicate
+from ._mfa import MFA, PasswordVerifier, UserPredicate
 from ._oauth_server import OAuthServer
 from ._password import DEFAULT_PASSWORD_HASHER, PasswordHasher
 from ._session import (
@@ -65,7 +65,6 @@ class Context:
         password_hasher: PasswordHasher | None = None,
         user_can_authenticate: UserCanAuthenticate | None = None,
         mfa_storage: MFAStorage | None = None,
-        requires_mfa: RequiresMFA | None = None,
         provider_ids: frozenset[str] = frozenset(),
         mfa_password_verifier: PasswordVerifier | None = None,
         mfa_has_password: UserPredicate | None = None,
@@ -112,8 +111,6 @@ class Context:
                 "Two-factor authentication needs both config['mfa'] and an "
                 "mfa_storage"
             )
-        if requires_mfa is not None and mfa_config is None:
-            raise ValueError("requires_mfa needs config['mfa'] and an mfa_storage")
         # None when two-factor authentication is off.
         self.mfa: MFA | None = None
         if mfa_config is not None:
@@ -125,7 +122,6 @@ class Context:
                 accounts_storage=accounts_storage,
                 hooks=self.hooks,
                 provider_ids=provider_ids,
-                requires_mfa=requires_mfa,
                 password_hasher=self.password_hasher,
                 verify_password=mfa_password_verifier,
                 has_password=mfa_has_password,
@@ -134,7 +130,8 @@ class Context:
             # A provider's callback sends a sign-in that needs its second
             # factor to the verify page. Only core's rule can rule that out.
             challenges_providers = (
-                requires_mfa is not None or self.mfa.config["require_for_providers"]
+                self.mfa.requires_mfa is not None
+                or self.mfa.config["require_for_providers"]
             )
             if provider_ids and challenges_providers and self.mfa.verify_url is None:
                 raise ValueError(

@@ -19,6 +19,7 @@ from ._authorization_code import (
     AuthorizationCodeGrantData,
 )
 from ._context import Context
+from ._mfa import SecondFactorRequired
 from ._password import _verify_and_upgrade
 from ._route import Route
 from ._tokens import IssuedToken, TokenIssueRequest
@@ -368,7 +369,10 @@ class Issuer:
                     login_method="password",
                 )
             )
-        except MFARequired as required:
+        except (SecondFactorRequired, MFARequired) as required:
+            # An MFARequired is the token_issuer's or a hook's. One from a
+            # sign-in through CrossAuth carries a challenge this grant cannot
+            # finish.
             assert context.mfa is not None
             if required.enrollment_required:
                 # This grant has no page to set up an authenticator on.
@@ -386,7 +390,6 @@ class Issuer:
                     "username": request.username,
                 },
             )
-            assert started.challenge is not None
             return Response(
                 status_code=403,
                 body=MFARequiredResponse(

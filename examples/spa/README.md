@@ -45,13 +45,14 @@ everyone:
 REQUIRE_2FA=1 uv run --package cross-auth-fastapi-example fastapi dev main.py
 ```
 
-It passes `requires_mfa=require_two_factor` (in `examples/fastapi/main.py`) to
-`CrossAuth`. A user without an authenticator is not refused: the backend's
-verify page at `/login/2fa` shows the QR code and key, takes the first code,
-shows the recovery codes, and then finishes the sign-in. This SPA's password
-form uses the password grant at `/auth/token`, which has no page to set 2FA up
-on, so it answers `mfa_enrollment_required` for such a user. Unset, nothing
-changes: only users who turned 2FA on at `/settings/2fa` are asked for a code.
+It sets `config["mfa"]["requires_mfa"]` to `require_two_factor` (in
+`examples/fastapi/main.py`). A user without an authenticator is not refused: the
+backend's verify page at `/login/2fa` shows the QR code and key, takes the first
+code, shows the recovery codes, and then finishes the sign-in. This SPA's
+password form uses the password grant at `/auth/token`, which has no page to set
+2FA up on, so it answers `mfa_enrollment_required` for such a user. Unset,
+nothing changes: only users who turned 2FA on at `/settings/2fa` are asked for a
+code.
 
 ## End-to-End Test
 

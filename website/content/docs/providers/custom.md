@@ -59,9 +59,9 @@ class CustomProvider(OAuth2Provider):
 
 The base `fetch_user_info` requests `user_info_endpoint` with the access token
 and returns the provider's JSON as it is. When the request fails it raises
-`OAuth2Exception`, which the callback reports as an OAuth error. Cross Auth
-reads `id`, `email` and `email_verified` from the result, so a provider that
-already uses those names needs no override.
+`OAuth2Exception`, which the callback reports as an OAuth error. It is a
+`CrossAuthException`. Cross Auth reads `id`, `email` and `email_verified` from
+the result, so a provider that already uses those names needs no override.
 
 Report `email_verified` as the provider states it: `True`, `False`, or `None`
 when it does not say. Linking a sign-in to an existing user by email requires

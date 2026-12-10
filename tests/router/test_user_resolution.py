@@ -101,7 +101,7 @@ def _sign_in_client(
     account_linking_enabled: bool,
 ) -> TestClient:
     auth = _build_auth(
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
         providers=[provider],

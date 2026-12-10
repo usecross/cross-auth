@@ -24,10 +24,9 @@ class MFARequired(CrossAuthException):
     """A sign-in passed its first factor and now needs a second one.
 
     Nothing was issued. ``challenge`` is the single-use token to finish the
-    sign-in with, through ``CrossAuth.complete_mfa_login`` or ``verify_mfa``;
-    it is ``None`` until the layer that started the sign-in stores one.
-    ``methods`` lists what the user can answer with: ``"totp"`` and, when
-    they have codes left, ``"recovery_code"``.
+    sign-in with, through ``CrossAuth.complete_mfa_login`` or
+    ``complete_mfa_token_login``. ``methods`` lists what the user can answer
+    with: ``"totp"`` and, when they have codes left, ``"recovery_code"``.
 
     ``enrollment_required`` is True when ``requires_mfa`` asks for a second
     factor the user does not have yet. ``methods`` is then empty: the user
@@ -42,8 +41,7 @@ class MFARequired(CrossAuthException):
         user_id: str,
         login_method: str | None,
         methods: list[str],
-        challenge: str | None = None,
-        revoked_marker: str | None = None,
+        challenge: str,
         enrollment_required: bool = False,
     ) -> None:
         super().__init__(
@@ -56,6 +54,3 @@ class MFARequired(CrossAuthException):
         self.methods = methods
         self.enrollment_required = enrollment_required
         self.challenge = challenge
-        # Cross Auth's own: the user's 2FA revocation marker when the first
-        # factor passed, which the challenge keeps.
-        self.revoked_marker = revoked_marker

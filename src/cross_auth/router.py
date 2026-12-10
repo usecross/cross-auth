@@ -1,4 +1,3 @@
-import warnings
 from collections.abc import Callable
 from functools import partial
 from typing import Any, Self
@@ -22,7 +21,6 @@ from ._issuer import Issuer
 from ._oauth_server import OAuthServer
 from ._password import PasswordHasher
 from ._route import Route
-from ._mfa import RequiresMFA
 from ._mfa_routes import mfa_routes
 from ._session import UserCanAuthenticate
 from ._session_routes import session_routes
@@ -30,12 +28,6 @@ from ._setup import AuthSetup, build_auth_setup
 from ._storage import MFAStorage, SessionStorage
 from .hooks import HookRegistry
 from .social_providers.oauth import OAuth2Provider
-
-_TRUSTED_ORIGINS_DEPRECATION = (
-    "trusted_origins has no effect and will be removed in a future release. "
-    "It does not configure CORS or CSRF protection; configure those in your "
-    "application."
-)
 
 
 def _provider_routes(
@@ -151,7 +143,6 @@ class AuthRouter(APIRouter):
         accounts_storage: AccountsStorage,
         get_user_from_request: Callable[[HTTPRequest], User | None],
         *,
-        trusted_origins: list[str] | None = None,
         session_storage: SessionStorage | None = None,
         base_url: str | None = None,
         config: Config | None = None,
@@ -162,12 +153,7 @@ class AuthRouter(APIRouter):
         password_hasher: PasswordHasher | None = None,
         user_can_authenticate: UserCanAuthenticate | None = None,
         mfa_storage: MFAStorage | None = None,
-        requires_mfa: RequiresMFA | None = None,
     ):
-        if trusted_origins is not None:
-            warnings.warn(
-                _TRUSTED_ORIGINS_DEPRECATION, DeprecationWarning, stacklevel=2
-            )
         setup = build_auth_setup(
             providers=providers,
             secondary_storage=secondary_storage,
@@ -183,7 +169,6 @@ class AuthRouter(APIRouter):
             password_hasher=password_hasher,
             user_can_authenticate=user_can_authenticate,
             mfa_storage=mfa_storage,
-            requires_mfa=requires_mfa,
         )
         self._mount(setup)
 

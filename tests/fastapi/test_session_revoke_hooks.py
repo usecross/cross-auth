@@ -25,7 +25,7 @@ def _make_auth(
 ) -> tuple[CrossAuth, Recorded]:
     auth = CrossAuth(
         providers=[],
-        storage=secondary_storage,
+        secondary_storage=secondary_storage,
         accounts_storage=accounts_storage,
         session_storage=session_storage,
     )

@@ -44,7 +44,7 @@ def test_only_one_concurrent_callback_succeeds(
 
     storage = RacingStorage(redis_client)
     app = FastAPI()
-    app.include_router(build_auth(storage=storage).router)
+    app.include_router(build_auth(secondary_storage=storage).router)
     mock_token_and_userinfo(email="redis-race@example.com")
     with TestClient(app, follow_redirects=False) as browser:
         _, state = start_provider_auth(browser, "/fake/login")
@@ -78,7 +78,7 @@ def test_only_one_concurrent_link_finalization_succeeds(redis_client, build_auth
     app = FastAPI()
     app.include_router(
         build_auth(
-            storage=storage, config={"account_linking": {"enabled": True}}
+            secondary_storage=storage, config={"account_linking": {"enabled": True}}
         ).router
     )
     mock_token_and_userinfo(email="test@example.com", provider_user_id="redis-linked")
@@ -103,7 +103,7 @@ def test_only_one_concurrent_link_finalization_succeeds(redis_client, build_auth
 def test_expired_redis_state_cannot_complete(redis_client, build_auth):
     storage = RedisStorage(redis_client)
     app = FastAPI()
-    app.include_router(build_auth(storage=storage).router)
+    app.include_router(build_auth(secondary_storage=storage).router)
     with TestClient(app, follow_redirects=False) as browser:
         _, state = start_provider_auth(browser, "/fake/login")
         key = f"oauth:authorization_request:v2:{state}"
