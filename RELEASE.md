@@ -43,9 +43,10 @@ event from `cross_auth` raises `ImportError`.
   `mfa_required` and status 401, so handlers of `CrossAuthException` answer as
   before. Application code that raises an `MFARequired` of its own inside a
   sign-in, such as a `login` before hook, no longer has a new challenge stored
-  for it. `/token` still stores one when a `token_issuer` raises it.
-  `Context.issue_token`, which stores no challenge, raises the private exception
-  where it raised an `MFARequired` without one.
+  for it. The password grant on `/token` still stores one, whether a
+  `token_issuer` or a hook raises it. `Context.issue_token`, which stores no
+  challenge, raises the private exception where it raised an `MFARequired`
+  without one.
 - **`OAuth2Exception`.** `except CrossAuthException` now catches a provider
   failure too, for example an invalid `id_token` in `sign_in_with_id_token`. If
   you handle both in one `try`, put `except OAuth2Exception` first. The provider
@@ -69,6 +70,15 @@ nothing in Cross Auth called are removed. Use the `CrossAuth` methods:
 | `get_current_session(request, ...)` | `auth.get_current_session(request)`              |
 | `delete_session(...)`               | `auth.logout(...)` or `auth.revoke_session(...)` |
 | `hash_password(password)`           | `auth.password_hasher.hash(password)`            |
+
+`delete_session` took a session token. With only a token, look its session up
+and revoke it:
+
+```python
+authenticated = auth.authenticate_session_token(token)
+if authenticated is not None:
+    auth.revoke_session(authenticated.session.id, user_id=authenticated.user.id)
+```
 
 ## Documentation
 

@@ -370,8 +370,9 @@ class Issuer:
                 )
             )
         except (SecondFactorRequired, MFARequired) as required:
-            # An MFARequired is the token_issuer's: it signed in through
-            # CrossAuth, whose challenge is not one this grant can finish.
+            # An MFARequired is the token_issuer's or a hook's. One from a
+            # sign-in through CrossAuth carries a challenge this grant cannot
+            # finish.
             assert context.mfa is not None
             if required.enrollment_required:
                 # This grant has no page to set up an authenticator on.
