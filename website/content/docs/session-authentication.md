@@ -42,7 +42,7 @@ if user is None:
     ...
 
 # Create session + set cookie in one step
-response = JSONResponse({"user": user.id})
+response = JSONResponse({"user": str(user.id)})
 auth.login(str(user.id), response=response)
 ```
 

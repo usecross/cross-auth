@@ -49,8 +49,8 @@ event from `cross_auth` raises `ImportError`.
 - **`OAuth2Exception`.** `except CrossAuthException` now catches a provider
   failure too, for example an invalid `id_token` in `sign_in_with_id_token`. If
   you handle both in one `try`, put `except OAuth2Exception` first. The provider
-  callback answers these with 400, as before. `str()`, `repr()` and `args` of
-  one still show its description. One raised where Cross Auth handles only
+  callback answers these as before. `str()`, `repr()` and `args` of one still
+  show its description. One raised where Cross Auth handles only
   `CrossAuthException`, such as in a before hook, is now answered as that hook's
   refusal instead of propagating.
 - **`verify_mfa`.** Only the method is renamed, to pair with

@@ -69,7 +69,7 @@ def login(form: LoginForm):
     if user is None:
         return JSONResponse({"error": "Invalid credentials"}, status_code=401)
 
-    response = JSONResponse({"user": user.id})
+    response = JSONResponse({"user": str(user.id)})
     auth.login(str(user.id), response=response)
     return response
 

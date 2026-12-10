@@ -59,7 +59,7 @@ class CustomProvider(OAuth2Provider):
 
 The base `fetch_user_info` requests `user_info_endpoint` with the access token
 and returns the provider's JSON as it is. When the request fails it raises
-`OAuth2Exception`, which the callback reports as an OAuth error (400). It is a
+`OAuth2Exception`, which the callback reports as an OAuth error. It is a
 `CrossAuthException`. Cross Auth reads `id`, `email` and `email_verified` from
 the result, so a provider that already uses those names needs no override.
 

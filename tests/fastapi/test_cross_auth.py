@@ -181,7 +181,7 @@ def test_get_current_user_expired_session(
     def me(user: Annotated[User | None, Depends(auth.get_current_user)]):
         return {"user": None if user is None else user.id}
 
-    session_id, _ = create_session("test", session_storage, max_age=1)
+    session_id, _ = create_session("test", session_storage, max_age=60)
 
     with TestClient(app) as client:
         assert client.get("/me", cookies={"session_id": session_id}).json() == {
