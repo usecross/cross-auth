@@ -331,6 +331,25 @@ oauth_server = OAuthServer(
 - Any client `get_client` returns can use the grant. A CLI needs no redirect
   URIs. The lookup returns its `client_name` for the approval page.
 
+To keep the grant to some clients, so that no request shows the name of one that
+never signs in this way, refuse the others in a
+[`device.code`](/docs/hooks#devicecode) before hook:
+
+```python
+from cross_auth.exceptions import CrossAuthException
+from cross_auth.hooks import BeforeDeviceCodeEvent
+
+DEVICE_CLIENTS = {"example-cli"}
+
+
+@auth.before("device.code")
+def only_device_clients(event: BeforeDeviceCodeEvent) -> None:
+    if event.client_id not in DEVICE_CLIENTS:
+        raise CrossAuthException(
+            "unauthorized_client", "This client cannot use the device grant"
+        )
+```
+
 Paths are relative to where you include `auth.router`:
 
 | Route                                                             | Called by          | Does                                                                    |
