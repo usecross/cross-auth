@@ -1539,6 +1539,179 @@ def test_reauthenticating_checks_the_password_with_the_apps_hasher(
     assert right.status_code == 200, right.text
 
 
+# Reauthentication's own lockout ---------------------------------------------
+
+
+def test_wrong_passwords_lock_reauthentication(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+) -> None:
+    """A signed-in session cannot try passwords without limit: once it is
+    locked, not even the right password is checked."""
+    auth = make_auth(
+        engine,
+        secondary_storage,
+        accounts_storage,
+        session_storage,
+        fake_provider,
+        lockout_failures=3,
+    )
+    reported: list[tuple[str, str | None]] = []
+    auth.after("mfa.verify")(
+        lambda event: reported.append((event.method, event.reason))
+    )
+    with app_for(auth) as client:
+        assert client.post("/login").status_code == 200
+        for _ in range(3):
+            wrong = client.post("/reauthenticate", json={"password": "not it"})
+            assert wrong.json()["error"] == "invalid_password"
+
+        locked = client.post("/reauthenticate", json={"password": TEST_PASSWORD})
+
+    assert (locked.status_code, locked.json()["error"]) == (429, "mfa_locked")
+    assert reported == [("password", "invalid_password")] * 3 + [("password", "locked")]
+
+
+def test_a_failing_hook_does_not_leave_a_correct_proof_counted(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+) -> None:
+    """A correct proof clears its count before ``mfa.verify`` runs, so retrying
+    after the hook failed is not refused as one attempt too many."""
+    auth = make_auth(
+        engine,
+        secondary_storage,
+        accounts_storage,
+        session_storage,
+        fake_provider,
+        lockout_failures=2,
+    )
+    failed: list[Any] = []
+
+    def fails_once_on_success(event: Any) -> None:
+        if event.reason is None and not failed:
+            failed.append(event)
+            raise RuntimeError("the hook is down")
+
+    auth.after("mfa.verify")(fails_once_on_success)
+    with app_for(auth) as client:
+        assert client.post("/login").status_code == 200
+        wrong = client.post("/reauthenticate", json={"password": "not it"})
+        assert wrong.status_code == 400
+        with pytest.raises(RuntimeError, match="the hook is down"):
+            client.post("/reauthenticate", json={"password": TEST_PASSWORD})
+
+        retried = client.post("/reauthenticate", json={"password": TEST_PASSWORD})
+
+    assert retried.status_code == 200, retried.json()
+
+
+def test_a_correct_proof_clears_only_its_own_count(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+) -> None:
+    """Someone who knows the password could otherwise guess codes forever,
+    starting them over with the password after every few wrong ones."""
+    auth = make_auth(
+        engine,
+        secondary_storage,
+        accounts_storage,
+        session_storage,
+        fake_provider,
+        lockout_failures=3,
+    )
+
+    def reauthenticate(**proof: str) -> int:
+        return client.post("/reauthenticate", json=proof).status_code
+
+    with app_for(auth) as client:
+        assert client.post("/login").status_code == 200
+        secret, _ = enroll(client)
+        # Wrong passwords start over after the right one.
+        for _ in range(2):
+            assert [reauthenticate(password="not it") for _ in range(2)] == [400, 400]
+            assert reauthenticate(password=TEST_PASSWORD) == 200
+
+        assert [reauthenticate(code="000000") for _ in range(2)] == [400, 400]
+        assert reauthenticate(password=TEST_PASSWORD) == 200
+        assert reauthenticate(code="000000") == 400
+        # The codes' count went on: this is their fourth attempt.
+        assert reauthenticate(code=code_now(secret, 1)) == 429
+
+
+def test_wrong_codes_while_reauthenticating_do_not_lock_sign_in(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+) -> None:
+    """A signed-in session, perhaps a stolen one, must not be able to lock its
+    user out of signing in."""
+    auth = make_auth(
+        engine,
+        secondary_storage,
+        accounts_storage,
+        session_storage,
+        fake_provider,
+        lockout_failures=3,
+    )
+    with app_for(auth) as client:
+        assert client.post("/login").status_code == 200
+        secret, _ = enroll(client)
+        for _ in range(3):
+            wrong = client.post("/reauthenticate", json={"code": "000000"})
+            assert wrong.json()["error"] == "invalid_code"
+        locked = client.post("/reauthenticate", json={"code": "000000"})
+        assert locked.status_code == 429
+
+    token, _ = auth.complete_mfa_token_login(_paused(auth), code=code_now(secret, 1))
+
+    assert token
+    with Session(engine) as db:
+        factor = db.exec(select(MFATestFactor)).one()
+    assert (factor.failed_attempts, factor.locked_until) == (0, None)
+
+
+def test_sign_ins_lock_still_refuses_codes_when_reauthenticating(
+    engine: Any,
+    secondary_storage: Any,
+    accounts_storage: MemoryAccountsStorage,
+    session_storage: MemorySessionStorage,
+    fake_provider: FakeProvider,
+) -> None:
+    """Codes guessed at sign-in lock the authenticator everywhere; the
+    password is another proof and still works."""
+    auth = make_auth(
+        engine,
+        secondary_storage,
+        accounts_storage,
+        session_storage,
+        fake_provider,
+        lockout_failures=1,
+    )
+    with app_for(auth) as client:
+        assert client.post("/login").status_code == 200
+        secret, _ = enroll(client)
+        with pytest.raises(CrossAuthException):
+            auth.complete_mfa_token_login(_paused(auth), code="000000")
+
+        refused = client.post("/reauthenticate", json={"code": code_now(secret, 1)})
+        confirmed = client.post("/reauthenticate", json={"password": TEST_PASSWORD})
+
+    assert (refused.status_code, refused.json()["error"]) == (429, "mfa_locked")
+    assert confirmed.status_code == 200
+
+
 # Finishing each challenge where it belongs -----------------------------------
 
 

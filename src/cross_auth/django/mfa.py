@@ -487,7 +487,11 @@ def reauthenticate(
 ) -> datetime:
     """Check one proof of identity; return until when 2FA changes are allowed.
 
-    The password is checked with Django's ``check_password()``.
+    The password is checked with Django's ``check_password()``. Each attempt
+    is counted toward a limit in the secondary storage, which joins the
+    caller's transaction: catch the ``CrossAuthException`` a wrong proof
+    raises inside it, or a rollback, such as ``ATOMIC_REQUESTS`` on an error,
+    undoes the count.
     """
     context, current = _current(request)
     return flow.reauthenticate(

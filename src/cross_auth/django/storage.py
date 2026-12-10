@@ -464,7 +464,8 @@ class DjangoAccountsStorage:
 class DjangoSecondaryStorage:
     """Expiring key/value storage on the ``cross_auth.ExpiringValue`` table.
 
-    ``pop`` locks before reading so consumption also serializes with ``set``.
+    ``pop`` and ``increment`` lock before reading, so they also serialize with
+    ``set``.
     Expired rows are logically absent; schedule ``clear_expired`` separately
     to reclaim them instead of scanning the table on each OAuth write.
     """
@@ -514,6 +515,34 @@ class DjangoSecondaryStorage:
             if row.expires_at is not None and row.expires_at <= timezone.now():
                 return None
             return row.value
+
+    def increment(self, key: str, ttl: int) -> int:
+        while True:
+            # Locked the way pop locks: the write comes before the read.
+            with transaction.atomic(using=self.alias):
+                rows = self._values().filter(key=key)
+                if rows.update(value=F("value")):
+                    # Read once the lock is held: waiting for it may outlast
+                    # the counter.
+                    now = timezone.now()
+                    row = rows.get()
+                    if row.expires_at is not None and row.expires_at <= now:
+                        count, expires_at = 1, now + timedelta(seconds=ttl)
+                    else:
+                        count, expires_at = int(row.value) + 1, row.expires_at
+                    rows.update(value=str(count), expires_at=expires_at)
+                    return count
+            try:
+                with transaction.atomic(using=self.alias):
+                    self._values().create(
+                        key=key,
+                        value="1",
+                        expires_at=timezone.now() + timedelta(seconds=ttl),
+                    )
+                return 1
+            except IntegrityError:
+                # Another request created the counter first: count on its row.
+                continue
 
     def clear_expired(self) -> int:
         """Delete expired values; call from scheduled maintenance, not requests."""

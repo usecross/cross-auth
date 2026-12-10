@@ -1553,10 +1553,14 @@ def start_2fa(request):
 
 Changes need a sign-in or `reauthenticate()` in the last five minutes; otherwise
 they raise `ReauthenticationRequired`. Passwords are checked with Django's
-`check_password()`. Enrolling needs a connected provider account that verified
-the user's email (`"allow_unverified_email": True` turns that off). Built-in
-HTML settings pages are planned
-([#126](https://github.com/usecross/cross-auth/issues/126)).
+`check_password()`. `reauthenticate()` counts each attempt toward
+[its limit](/docs/two-factor#turning-2fa-on-and-off) in the database, inside the
+caller's transaction: catch the `CrossAuthException` a wrong proof raises, as
+the built-in view does. If it escapes a transaction, such as the one
+`ATOMIC_REQUESTS` opens, the rollback undoes the count. Enrolling needs a
+connected provider account that verified the user's email
+(`"allow_unverified_email": True` turns that off). Built-in HTML settings pages
+are planned ([#126](https://github.com/usecross/cross-auth/issues/126)).
 
 `@mfa_required` works like `login_required`, and also needs the session's
 sign-in to have passed 2FA.
@@ -1601,11 +1605,11 @@ sign-in.
 
 ### Expired sign-in state
 
-`DjangoSecondaryStorage.get()` and `pop()` treat expired values as absent, so
-expiry does not depend on a cleanup job. `set()` no longer sweeps unrelated
-expired rows from `cross_auth_expiringvalue` on each write. Reclaim those rows
-by calling `clear_expired()` from your own scheduled management command or
-periodic task, with Django initialized:
+`DjangoSecondaryStorage.get()`, `pop()` and `increment()` treat expired values
+as absent, so expiry does not depend on a cleanup job. `set()` no longer sweeps
+unrelated expired rows from `cross_auth_expiringvalue` on each write. Reclaim
+those rows by calling `clear_expired()` from your own scheduled management
+command or periodic task, with Django initialized:
 
 ```python
 from cross_auth.django.storage import DjangoSecondaryStorage

@@ -84,7 +84,7 @@ your migrations, before you turn 2FA on. Any storage implementing the
 | `allow_unverified_email`   | `False`         | Allow users whose email is unverified to turn on 2FA.                                                        |
 | `challenge_ttl`            | `300`           | Seconds a sign-in may wait for its code, at most `3600`.                                                     |
 | `max_attempts`             | `5`             | Wrong codes one sign-in may try before it must start over.                                                   |
-| `lockout_failures`         | `10`            | Wrong codes, across sign-ins, that lock the user's 2FA...                                                    |
+| `lockout_failures`         | `10`            | Wrong codes, across sign-ins, that lock the user's 2FA... Also the attempts `reauthenticate` allows.         |
 | `lockout_seconds`          | `900`           | ...for this long, at most `2592000` (30 days).                                                               |
 | `reauthentication_max_age` | `300`           | Seconds after a sign-in or `reauthenticate` during which 2FA settings may change, at most `86400`.           |
 | `totp_tolerance`           | `1`             | Time steps accepted either side of now.                                                                      |
@@ -207,6 +207,15 @@ approved from another session: it must `reauthenticate` first, with a password
 or a code. `reauthenticate` checks a password with the
 [`password_hasher`](/docs/session-authentication#password-hashing) that sign-in
 uses, so an application with its own hasher needs nothing more for 2FA.
+
+`reauthenticate` counts its attempts apart from sign-in, so that a signed-in
+session cannot lock its user out of signing in: wrong codes there do not count
+toward sign-in's lockout. Passwords and codes (TOTP and recovery codes) each
+allow `lockout_failures` attempts in `lockout_seconds`, counted from the first;
+past that it raises `mfa_locked` (429) without checking the proof. A correct
+proof clears only its own count, so the right password does not start the codes
+over. A code is still refused while sign-in is locked. The count is kept in the
+secondary storage, with its [`increment`](/docs/storage#secondarystorage).
 
 ```python
 auth.get_mfa_status(request)  # MFAStatus(enabled, factors, recovery_codes_remaining)
@@ -370,4 +379,4 @@ sign-ins alone.
 - 2FA is checked only after the password matched, so it never reveals whether an
   account has 2FA.
 - Rate-limit `/mfa/verify`, `/reauthenticate` and your own code routes as you
-  would your login route; the lockout is a backstop.
+  would your login route; the lockouts are a backstop.

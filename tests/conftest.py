@@ -1,3 +1,5 @@
+import os
+import threading
 import time
 import uuid
 from collections.abc import Callable, Generator, Mapping
@@ -89,6 +91,7 @@ class User:
 class MemoryStorage(SecondaryStorage):
     def __init__(self) -> None:
         self.data: dict[str, tuple[str, float | None]] = {}
+        self._increment_lock = threading.Lock()
 
     def set(self, key: str, value: str, ttl: int | None = None) -> None:
         expires_at = time.monotonic() + ttl if ttl is not None else None
@@ -111,6 +114,17 @@ class MemoryStorage(SecondaryStorage):
         value = self.get(key)
         self.data.pop(key, None)
         return value
+
+    def increment(self, key: str, ttl: int) -> int:
+        # Atomic as the protocol requires, for tests that send requests at once.
+        with self._increment_lock:
+            current = self.get(key)
+            if current is None:
+                self.set(key, "1", ttl=ttl)
+                return 1
+            count = int(current) + 1
+            self.data[key] = (str(count), self.data[key][1])
+            return count
 
 
 @dataclass
@@ -812,3 +826,22 @@ def legacy_password_grant() -> pytest.WarningsRecorder:
     return pytest.warns(
         DeprecationWarning, match="The OAuth password grant is deprecated"
     )
+
+
+@pytest.fixture(scope="module")
+def redis_client() -> Generator[Any, None, None]:
+    """A client for a real Redis server in a container; skipped without Docker."""
+    from testcontainers.redis import RedisContainer
+
+    try:
+        # Without Docker, building the container can fail as well as starting it.
+        container = RedisContainer("redis:7-alpine")
+        container.start()
+    except Exception as exc:
+        if os.environ.get("CI"):
+            raise
+        pytest.skip(f"Docker unavailable for testcontainers: {exc}")
+    try:
+        yield container.get_client()
+    finally:
+        container.stop()

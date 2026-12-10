@@ -462,8 +462,8 @@ class AfterMFAVerifyEvent:
     """A code was checked. Runs for failures too, for audit logs.
 
     ``method`` is ``"totp"``, ``"recovery_code"`` or, for reauthentication,
-    ``"password"``. ``reason`` is ``"invalid_code"`` or ``"locked"`` when
-    ``success`` is False. ``recovery_codes_remaining`` is set after a recovery
+    ``"password"``. ``reason`` is ``"invalid_code"``, ``"invalid_password"`` or
+    ``"locked"`` when ``success`` is False. ``recovery_codes_remaining`` is set after a recovery
     code is used, so the application can warn a user who is running out.
     """
 
