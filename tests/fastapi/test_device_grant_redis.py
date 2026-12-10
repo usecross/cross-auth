@@ -51,9 +51,11 @@ class RacingStorage(RedisStorage):
         self.racing = False
 
     def get(self, key: str) -> str | None:
+        value = super().get(key)
         if self.racing and key.startswith(RACED_GETS):
+            # Held after the read, so both requests read before either writes.
             self.barrier.wait(timeout=10)
-        return super().get(key)
+        return value
 
     def pop(self, key: str) -> str | None:
         if self.racing and key.startswith(RACED_POPS):

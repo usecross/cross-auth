@@ -40,9 +40,9 @@ oauth_server = OAuthServer(
   not challenge the device: the approving session passed any second factor.
 - New hooks: `device.code`, whose before hook can attach metadata the approval
   page reads back, `device.approve`, and `token.device_code`.
-- `OAuthClient` gains an optional `client_name`. `/token` stores it on the
-  sessions it creates, for every grant, and the approval page gets it from the
-  lookup. `TokenIssueRequest.grant_type` can be `"device_code"`.
+- `OAuthClient` gains an optional `client_name`. The authorization code and
+  device grants store it on the sessions they create, and the approval page gets
+  it from the lookup. `TokenIssueRequest.grant_type` can be `"device_code"`.
 - The state lives in `SecondaryStorage`, under hashes of the codes, so there is
   nothing to migrate.
 

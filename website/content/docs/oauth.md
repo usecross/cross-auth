@@ -134,7 +134,8 @@ another client's callback. To combine hardcoded and database clients, implement
 that precedence in your lookup.
 
 Give a client a `client_name` to show users which application a session belongs
-to: `/token` stores it, with the client ID, on the sessions it creates, and
+to: the authorization code and device grants store it, with the client ID, on
+the sessions they create, and
 [`GET /sessions`](/docs/session-authentication#list-and-revoke-sessions) returns
 it.
 
@@ -390,11 +391,12 @@ everything but letters and digits in what the user types, so `bcdf ghjk` finds
 
 The page belongs to your application: a SPA calls the routes above with the
 user's session, and a server-rendered page calls the same operations as methods.
-Show the user what asked, so they can tell whether it is their device: the
-client's name, when and from which address and user agent the request was made,
-and anything your `device.code` hook attached. Approve only when the user
-confirms, never when the page loads, even from `verification_uri_complete`:
-someone else may have sent them the link.
+Show the user what asked, so they can tell whether it is their device: the user
+code, to compare with the one their device shows, the client's name, when and
+from which address and user agent the request was made, and anything your
+`device.code` hook attached. Approve only when the user confirms, never when the
+page loads, even from `verification_uri_complete`: someone else may have sent
+them the link.
 
 ```python
 from typing import Annotated
@@ -448,7 +450,7 @@ still work; approve through the methods and issue tokens with a `token_issuer`.
 #### What the grant guarantees
 
 - **The session is created at the poll.** Approving only records the decision.
-  The first poll after it creates the session through the
+  The poll that collects it creates the session through the
   [`login` hooks](/docs/hooks#login), with `credential="bearer"` and
   `login_method="device"`, so a `token_issuer` receives
   `grant_type="device_code"`. The session stores the client's id and name and
@@ -464,9 +466,11 @@ still work; approve through the methods and issue tokens with a `token_issuer`.
   another account and approve; one at the poll ends it with `access_denied`.
 - **A device login is not asked for a second factor.** With
   [two-factor authentication](/docs/two-factor#which-sign-ins-are-challenged),
-  the approving session passed any second factor already, and the device has
-  nowhere to enter a code. The device's session can change 2FA settings only
-  after it reauthenticates.
+  the default rule does not challenge it: the user approves from a session that
+  is already signed in, and the device has nowhere to enter a code. A
+  `requires_mfa` of your own that challenges `"device"` logins ends the request
+  with `mfa_required`. The device's session can change 2FA settings only after
+  it reauthenticates.
 - **No code is stored in plaintext.** The state lives in `SecondaryStorage`
   under SHA-256 hashes of the codes, and every key expires with the request. The
   grant needs no table.

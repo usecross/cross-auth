@@ -296,9 +296,8 @@ class Issuer:
                 "Client ID does not match",
             )
 
-        if not context.is_valid_redirect_uri(
-            request.redirect_uri, client_id=request.client_id
-        ):
+        client = context.get_client(request.client_id)
+        if client is None or not client.check_redirect_uri(request.redirect_uri):
             return self._error_response(
                 "invalid_grant",
                 "Redirect URI is no longer registered for this client",
@@ -336,7 +335,8 @@ class Issuer:
                     http_request=http_request,
                     login_method=authorization_data.login_method,
                     mfa_method=authorization_data.mfa_method,
-                )
+                ),
+                client_name=client.client_name,
             )
         except CrossAuthException as e:
             return self._error_response(e.error, e.error_description)
@@ -532,7 +532,8 @@ class Issuer:
                     scope=authorization.scope,
                     http_request=http_request,
                     login_method="device",
-                )
+                ),
+                client_name=authorization.client_name,
             )
         except CrossAuthException as e:
             return self._error_response(e.error, e.error_description)

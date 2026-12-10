@@ -76,10 +76,10 @@ class OAuthClient(BaseModel):
     no authority. Claimed HTTPS redirects must be verified by the application
     platform; registering a URL here does not establish domain ownership.
 
-    ``client_name`` is the name to show users, as RFC 7591 names it. ``/token``
-    stores it on the sessions it creates, and the device grant returns it for
-    the approval page. A client that only uses the device grant needs no
-    redirect URIs.
+    ``client_name`` is the name to show users, as RFC 7591 names it. The
+    authorization code and device grants store it on the sessions they create,
+    and the device grant returns it for the approval page. A client that only
+    uses the device grant needs no redirect URIs.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")

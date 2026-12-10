@@ -24,7 +24,7 @@ class DeviceGrant:
 
     def __post_init__(self) -> None:
         parsed = urlsplit(self.verification_uri)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise ValueError("DeviceGrant.verification_uri must be an absolute URL")
         if parsed.fragment:
             raise ValueError("DeviceGrant.verification_uri must not have a fragment")

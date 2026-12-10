@@ -233,8 +233,9 @@ The [device authorization grant](/docs/oauth#device-authorization-grant) lets a
 signed-in user hand a session to a device that only shows a code. Someone can
 start a request on their own machine and send the code, or
 `verification_uri_complete`, to a user to approve, so the approval page should
-make the user confirm, and show what asked: the client's name, when and from
-which address and user agent. Never approve when the page loads.
+make the user confirm, and show what asked: the user code, to compare with the
+one on their device, the client's name, when and from which address and user
+agent. Never approve when the page loads.
 
 The user code has about 34 bits and is stored only as its SHA-256 hash, which
 keeps it out of the storage in plaintext but would not stop someone who reads

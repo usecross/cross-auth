@@ -261,6 +261,7 @@ def wait(clock: time_machine.Traveller, seconds: int = 5) -> None:
         {"verification_uri": "/device"},
         {"verification_uri": "example.com/device"},
         {"verification_uri": "ftp://example.com/device"},
+        {"verification_uri": "https://:443/device"},
         {"verification_uri": "https://example.com/device#code"},
         {"verification_uri": VERIFICATION_URI, "expires_in": 0},
         {"verification_uri": VERIFICATION_URI, "interval": -5},
@@ -512,8 +513,7 @@ def test_a_new_user_code_never_reuses_a_pending_one(
 
     assert first["user_code"] == "BBBB-BBBB"
     assert second["user_code"] == "CCCC-CCCC"
-    approved = auth.get_device_authorization("BBBB-BBBB")
-    assert approved is not None
+    assert auth.get_device_authorization("BBBB-BBBB") is not None
 
 
 def test_user_codes_are_formatted_in_two_halves() -> None:
