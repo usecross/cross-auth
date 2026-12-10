@@ -3,7 +3,7 @@ from collections.abc import Callable
 from typing import Annotated, Any, Literal, TypedDict
 from urllib.parse import parse_qsl
 
-from cross_web import AsyncHTTPRequest, FormData, Response
+from cross_web import FormData, Response
 from pydantic import BaseModel
 
 from ._context import Context
@@ -107,10 +107,7 @@ class Route:
             body: str | bytes = b"",
             form_data: FormData | None = None,
         ) -> FastAPIResponse:
-            async_request = AsyncHTTPRequest.from_fastapi(request)
-            route_request = make_http_request(
-                async_request, body=body, form_data=form_data
-            )
+            route_request = make_http_request(request, body=body, form_data=form_data)
             route_response = self.function(route_request, context)
 
             return route_response.to_fastapi()
@@ -128,11 +125,7 @@ class Route:
                 request: FastAPIRequest,
                 body: Annotated[Any, body_metadata] = None,
             ) -> FastAPIResponse:
-                form_data = (
-                    _body_to_form_data(body)
-                    if self.read_form_data and request.method == "POST"
-                    else None
-                )
+                form_data = _body_to_form_data(body) if self.read_form_data else None
                 request_body = _body_to_bytes(body) if self.read_body else b""
 
                 return run_handler(request, body=request_body, form_data=form_data)

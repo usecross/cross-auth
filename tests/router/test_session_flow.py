@@ -10,9 +10,9 @@ import respx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from cross_auth import SecondaryStorage, SessionStorage
 from cross_auth._auth_flow import AuthRequest
 from cross_auth._session import get_session
-from cross_auth._storage import SecondaryStorage, SessionStorage
 
 from .conftest import (
     load_auth_request,

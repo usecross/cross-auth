@@ -12,7 +12,17 @@ DisconnectResult = Literal["disconnected", "not_found", "last_login_method"]
 SessionStatus = Literal["active", "expired", "revoked"]
 
 CommitCallback = Callable[[], None]
-"""Work to run once a storage write is durable, such as after hooks."""
+"""Work to run once a storage write is durable, such as after hooks.
+
+Core passes one to a storage's ``on_commit`` after a successful write, to
+deliver its after hooks. An adapter whose operations commit before returning
+calls it immediately. An adapter whose writes join an application transaction
+calls it after the outermost transaction commits (not after an inner
+savepoint) and drops it if that transaction rolls back, so no after hook
+reports a change that did not last. Let the callback's exceptions propagate;
+they cannot undo the committed write.
+"""
+
 SessionListOrder = Literal[
     "updated_at_desc",
     "updated_at_asc",
@@ -323,15 +333,7 @@ class SessionStorage(Protocol):
         ...
 
     def on_commit(self, callback: CommitCallback) -> None:
-        """Run callback once the writes this storage just returned are committed.
-
-        Core calls this after a successful write to deliver its after hooks.
-        An adapter whose operations commit before returning calls callback
-        immediately. An adapter whose writes join an application transaction
-        calls it after the outermost transaction commits (not after an inner
-        savepoint) and drops it if that transaction rolls back. Let callback
-        exceptions propagate; they cannot undo the committed write.
-        """
+        """Run callback once the write is committed; see ``CommitCallback``."""
         ...
 
 
@@ -391,7 +393,13 @@ class SocialAccountCreate(TypedDict):
 
 
 class AccountsStorage(Protocol):
-    def find_user_by_email(self, email: str) -> User | None: ...
+    def find_user_by_email(self, email: str) -> User | None:
+        """Return the user with this email, or None.
+
+        Raise when several users have it instead of selecting an arbitrary
+        one: a sign-in must not attach a provider identity to the wrong user.
+        """
+        ...
 
     def find_user_by_id(self, id: Any) -> User | None: ...
 
@@ -513,14 +521,23 @@ class AccountsStorage(Protocol):
         ...
 
     def on_commit(self, callback: CommitCallback) -> None:
-        """Run callback once the writes this storage just returned are committed.
+        """Run callback once the write is committed; see ``CommitCallback``."""
+        ...
 
-        Core calls this after a successful write to deliver its after hooks.
-        An adapter whose operations commit before returning calls callback
-        immediately. An adapter whose writes join an application transaction
-        calls it after the outermost transaction commits (not after an inner
-        savepoint) and drops it if that transaction rolls back. Let callback
-        exceptions propagate; they cannot undo the committed write.
+
+@runtime_checkable
+class ReadSessionStorage(Protocol):
+    """An accounts storage that can read users in a caller's database session.
+
+    ``authenticate_session_token(..., db_session=...)`` needs one; other
+    accounts storages need not implement it.
+    """
+
+    def with_read_session(self, session: Any) -> AccountsStorage:
+        """Return a storage whose user lookups run in ``session``.
+
+        The users it returns belong to ``session``. Never commit or close
+        ``session``: the caller owns it.
         """
         ...
 
@@ -670,13 +687,5 @@ class MFAStorage(Protocol):
         ...
 
     def on_commit(self, callback: CommitCallback) -> None:
-        """Run callback once the writes this storage just returned are committed.
-
-        Core delivers the after hooks of factor and recovery-code changes this
-        way. A storage whose operations commit before returning calls it now.
-        One that joins an application transaction calls it after the outermost
-        transaction commits (not after an inner savepoint) and drops it if
-        that transaction rolls back, so no after hook reports a change that
-        did not last.
-        """
+        """Run callback once the write is committed; see ``CommitCallback``."""
         ...

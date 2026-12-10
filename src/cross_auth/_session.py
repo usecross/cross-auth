@@ -281,8 +281,12 @@ def get_session(
     storage: SessionStorage,
     config: SessionConfig | None = None,
 ) -> SessionRecord | None:
-    result = _get_session(session_token, storage, resolve_config(config))
-    return result[0] if result is not None else None
+    resolved = resolve_config(config)
+    session = _find_session(session_token, storage, resolved)
+    if session is None:
+        return None
+    result = _refresh_session(session, storage, resolved)
+    return None if result is None else result[0]
 
 
 @dataclass(frozen=True)
@@ -353,25 +357,6 @@ def _find_session(
     )
 
 
-def _get_session(
-    session_token: str,
-    storage: SessionStorage,
-    resolved: SessionConfig,
-    *,
-    refresh: bool = True,
-) -> tuple[SessionRecord, bool] | None:
-    """Resolve a session by token, returning (record, refreshed).
-
-    See ``_refresh_session`` for ``refreshed``.
-    """
-    session = _find_session(session_token, storage, resolved)
-    if session is None:
-        return None
-    if not refresh:
-        return session, False
-    return _refresh_session(session, storage, resolved)
-
-
 def _refresh_session(
     session: SessionRecord, storage: SessionStorage, resolved: SessionConfig
 ) -> tuple[SessionRecord, bool] | None:
@@ -384,7 +369,7 @@ def _refresh_session(
     roll the session forward can still update its ``last_active_at``.
     """
     now = datetime.now(tz=timezone.utc)
-    update_age = resolved.get("update_age")
+    update_age = resolved["update_age"]
     if update_age is None or now - session.updated_at < timedelta(seconds=update_age):
         return _record_activity(session, storage, resolved, now), False
 
@@ -413,7 +398,7 @@ def _record_activity(
     activity. The storage keeps it best-effort: it handles its own database
     errors, so an exception it raises is a bug and propagates.
     """
-    activity_interval = resolved.get("activity_interval")
+    activity_interval = resolved["activity_interval"]
     if activity_interval is None or not isinstance(storage, SessionActivityStorage):
         return session
 

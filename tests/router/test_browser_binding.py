@@ -290,7 +290,7 @@ def test_account_switch_rejects_callback(
         state = parse_qs(urlparse(url).query)["state"][0]
         other_user = replace(accounts_storage.find_user_by_id("test"), id="other")
         monkeypatch.setattr(
-            auth._router.context, "get_user_from_request", lambda request: other_user
+            auth.router.context, "get_user_from_request", lambda request: other_user
         )
         response = browser.get(
             "/fake/callback", params={"code": "code", "state": state}

@@ -56,13 +56,14 @@ def run_login(
     hooks run; pass ``None`` only when the caller has just checked the user
     it logs in. With ``mfa``, a sign-in that needs a second factor and has
     not passed one (``event.mfa_method`` is None) raises ``MFARequired``
-    before the hooks run and issues nothing; the caller stores a challenge. ``issue`` creates the credential from the approved event and
-    returns it with the Cross Auth session it created, if any. ``on_commit``
-    belongs to whatever stores the credential and schedules the after hook
-    once it is committed. Hook exceptions propagate: a before-hook failure
-    issues nothing; an after-hook failure leaves the issued credential in
-    place. ``after_issue`` runs once the credential is stored, before the
-    after hook is scheduled; what it raises propagates and no after hook runs.
+    before the hooks run and issues nothing; the caller stores a challenge.
+    ``issue`` creates the credential from the approved event and returns it
+    with the Cross Auth session it created, if any. ``on_commit`` belongs to
+    whatever stores the credential and schedules the after hook once it is
+    committed. Hook exceptions propagate: a before-hook failure issues
+    nothing; an after-hook failure leaves the issued credential in place.
+    ``after_issue`` runs once the credential is stored, before the after hook
+    is scheduled; what it raises propagates and no after hook runs.
     """
     if check_user is not None:
         check_user(event.user_id)
@@ -173,6 +174,26 @@ def _check_login_rewrite(
         raise ValueError("login before hooks must keep a session max_age")
 
 
+def _create_login_session(
+    event: BeforeLoginEvent,
+    session_storage: SessionStorage,
+    resolved: SessionConfig,
+) -> tuple[str, SessionRecord]:
+    """Create the session an approved ``login`` event describes."""
+    assert event.max_age is not None
+    return create_session(
+        event.user_id,
+        session_storage,
+        max_age=event.max_age,
+        metadata=event.metadata,
+        token_hasher=resolved["token_hasher"],
+        token_prefix=resolved["token_prefix"],
+        login_method=event.login_method,
+        store_ip=resolved["store_ip"],
+        mfa_method=event.mfa_method,
+    )
+
+
 def login_with_session(
     user_id: str,
     *,
@@ -202,16 +223,8 @@ def login_with_session(
     def issue(event: BeforeLoginEvent) -> tuple[Response, SessionRecord]:
         assert event.response is not None
         assert event.max_age is not None
-        session_token, session_record = create_session(
-            event.user_id,
-            session_storage,
-            max_age=event.max_age,
-            metadata=event.metadata,
-            token_hasher=resolved["token_hasher"],
-            token_prefix=resolved["token_prefix"],
-            login_method=event.login_method,
-            store_ip=resolved["store_ip"],
-            mfa_method=event.mfa_method,
+        session_token, session_record = _create_login_session(
+            event, session_storage, resolved
         )
         if event.response.cookies is None:
             event.response.cookies = []
@@ -263,17 +276,8 @@ def issue_bearer_session(
     def issue(
         event: BeforeLoginEvent,
     ) -> tuple[tuple[str, SessionRecord], SessionRecord]:
-        assert event.max_age is not None
-        session_token, session_record = create_session(
-            event.user_id,
-            session_storage,
-            max_age=event.max_age,
-            metadata=event.metadata,
-            token_hasher=resolved["token_hasher"],
-            token_prefix=resolved["token_prefix"],
-            login_method=event.login_method,
-            store_ip=resolved["store_ip"],
-            mfa_method=event.mfa_method,
+        session_token, session_record = _create_login_session(
+            event, session_storage, resolved
         )
         return (session_token, session_record), session_record
 
@@ -310,12 +314,12 @@ def logout_session(
     """Revoke the request's session and clear the session cookie on ``response``.
 
     The session token comes from the session cookie, then from an
-    ``Authorization: Bearer`` header. ``scope="all"`` revokes every session of that session's user. A
-    missing, unknown, expired or already revoked token revokes nothing.
-    With ``mfa``, ``scope="all"`` also ends the user's sign-ins that are
-    waiting for their second factor, as ``revoke_user_sessions`` does.
-    Returns the hook response; adapters decide how to send it and how to
-    surface hook exceptions.
+    ``Authorization: Bearer`` header. ``scope="all"`` revokes every session
+    of that session's user. A missing, unknown, expired or already revoked
+    token revokes nothing. With ``mfa``, ``scope="all"`` also ends the user's
+    sign-ins that are waiting for their second factor, as
+    ``revoke_user_sessions`` does. Returns the hook response; adapters decide
+    how to send it and how to surface hook exceptions.
     """
     current = resolve_current_session(
         request, session_storage, session_config, refresh=False

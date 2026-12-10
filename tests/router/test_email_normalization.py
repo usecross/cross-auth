@@ -2,7 +2,7 @@ import respx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from cross_auth._storage import AccountsStorage
+from cross_auth import AccountsStorage
 
 from .conftest import mock_token_and_userinfo, start_provider_auth
 

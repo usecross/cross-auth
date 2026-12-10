@@ -149,17 +149,17 @@ def _now() -> datetime:
     return datetime.now(tz=timezone.utc)
 
 
-def _aware(value: datetime) -> datetime:
+def aware(value: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
 
 
-def _digest(value: str) -> str:
+def digest(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 def hash_recovery_code(code: str) -> str:
     normalized = code.replace("-", "").replace(" ", "").strip().lower()
-    return _digest(normalized)
+    return digest(normalized)
 
 
 def generate_recovery_codes() -> list[str]:
@@ -282,8 +282,8 @@ class MFAFactorInfo:
             id=str(factor.id),
             type=factor.type,
             name=factor.name,
-            created_at=_aware(factor.created_at),
-            last_used_at=None if last_used_at is None else _aware(last_used_at),
+            created_at=aware(factor.created_at),
+            last_used_at=None if last_used_at is None else aware(last_used_at),
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -468,8 +468,7 @@ class MFA:
         email_verified: UserPredicate | None = None,
     ) -> None:
         self.config = resolve_config(config)
-        issuer = self.config["issuer"]
-        self.issuer = issuer
+        self.issuer = self.config["issuer"]
         self.cipher = _Cipher(config)
         self.storage = storage
         self.secondary_storage = secondary_storage
@@ -510,7 +509,7 @@ class MFA:
             recovery_codes_remaining=self.storage.count_recovery_codes(user_id),
         )
 
-    def _methods(self, user_id: Any, factors: Sequence[MFAFactor]) -> list[str]:
+    def methods(self, user_id: Any, factors: Sequence[MFAFactor]) -> list[str]:
         methods = sorted({factor.type for factor in factors})
         if self.storage.count_recovery_codes(user_id):
             methods.append("recovery_code")
@@ -567,7 +566,7 @@ class MFA:
         raise MFARequired(
             user_id=user_id,
             login_method=login_method,
-            methods=self._methods(user.id, factors),
+            methods=self.methods(user.id, factors),
             # Read now, as the first factor passes, not when the challenge is
             # stored: an after hook in between, or another request, may revoke
             # the user's sessions, and the challenge must count as revoked.
@@ -601,7 +600,7 @@ class MFA:
             enrollment=required.enrollment_required,
         )
         self.secondary_storage.set(
-            _CHALLENGE_KEY.format(digest=_digest(token)),
+            _CHALLENGE_KEY.format(digest=digest(token)),
             challenge.model_dump_json(),
             ttl=ttl,
         )
@@ -623,7 +622,7 @@ class MFA:
 
     def load_challenge(self, token: str) -> Challenge | None:
         challenge = _parse_challenge(
-            self.secondary_storage.get(_CHALLENGE_KEY.format(digest=_digest(token)))
+            self.secondary_storage.get(_CHALLENGE_KEY.format(digest=digest(token)))
         )
         if challenge is None or self.revoked(challenge):
             return None
@@ -649,7 +648,7 @@ class MFA:
         """
         marker = secrets.token_urlsafe(16)
         self.secondary_storage.set(
-            _REVOKED_KEY.format(digest=_digest(str(user_id))),
+            _REVOKED_KEY.format(digest=digest(str(user_id))),
             marker,
             ttl=_REVOKED_MARKER_TTL,
         )
@@ -657,7 +656,7 @@ class MFA:
 
     def _revoked_marker(self, user_id: Any) -> str | None:
         return self.secondary_storage.get(
-            _REVOKED_KEY.format(digest=_digest(str(user_id)))
+            _REVOKED_KEY.format(digest=digest(str(user_id)))
         )
 
     def revoked(self, challenge: Challenge) -> bool:
@@ -696,22 +695,23 @@ class MFA:
         has passed already and takes no code; one that has yet to is refused
         as ``mfa_enrollment_required``.
         """
-        key = _CHALLENGE_KEY.format(digest=_digest(token))
+        key = _CHALLENGE_KEY.format(digest=digest(token))
         # Take the challenge before checking, so only one request at a time can
         # spend a code on it, and two wrong codes cannot both read one count.
         challenge = _parse_challenge(self.secondary_storage.pop(key))
         # A revoked challenge stays taken, and is refused before its code is
         # checked, so it spends no code and counts no failure.
         if challenge is None or self.revoked(challenge):
-            raise _invalid_challenge()
+            raise invalid_challenge()
         if challenge.kind not in kinds:
             self._put_back(key, challenge)
-            raise _invalid_challenge()
+            raise invalid_challenge()
         if challenge.passed is not None:
             return challenge, challenge.passed
+        if challenge.enrollment:
+            self._put_back(key, challenge)
+            raise _enrollment_required()
         try:
-            if challenge.enrollment:
-                raise _enrollment_required()
             checked = self._check(
                 challenge.user_id, code=code, recovery_code=recovery_code
             )
@@ -736,6 +736,8 @@ class MFA:
         try:
             method = self._report(challenge.user_id, "sign_in", checked)
         except Exception:
+            # A refused code comes here too, not only a hook that raised:
+            # _report raises for it once the hook has run.
             if left.attempts_left > 0:
                 self._put_back(key, left)
             raise
@@ -756,7 +758,6 @@ class MFA:
             user_id,
             purpose,
             checked.method,
-            checked.reason is None,
             checked.reason,
             checked.recovery_codes_remaining,
         )
@@ -780,7 +781,7 @@ class MFA:
         method = "totp" if code is not None else "recovery_code"
         factors = self.storage.list_factors(user_id)
         locked_until = max(
-            (_aware(f.locked_until) for f in factors if f.locked_until is not None),
+            (aware(f.locked_until) for f in factors if f.locked_until is not None),
             default=None,
         )
         if locked_until is not None and locked_until > now:
@@ -848,7 +849,6 @@ class MFA:
         user_id: str,
         purpose: MFAVerifyPurpose,
         method: str,
-        success: bool,
         reason: str | None,
         recovery_codes_remaining: int | None = None,
     ) -> None:
@@ -858,7 +858,7 @@ class MFA:
                 user_id=user_id,
                 purpose=purpose,
                 method=method,
-                success=success,
+                success=reason is None,
                 reason=reason,
                 recovery_codes_remaining=recovery_codes_remaining,
             ),
@@ -872,20 +872,22 @@ class MFA:
             methods.append("password")
         factors = self.storage.list_factors(user.id)
         if factors:
-            methods.extend(self._methods(user.id, factors))
+            methods.extend(self.methods(user.id, factors))
         methods.append("sign_in_again")
         return methods
+
+    def recently_authenticated(self, authenticated_at: datetime | None) -> bool:
+        """Whether a proof of identity at that time still allows 2FA changes."""
+        max_age = timedelta(seconds=self.config["reauthentication_max_age"])
+        return (
+            authenticated_at is not None and _now() - aware(authenticated_at) <= max_age
+        )
 
     def require_recent_authentication(
         self, user: User, authenticated_at: datetime | None
     ) -> None:
-        max_age = timedelta(seconds=self.config["reauthentication_max_age"])
-        if (
-            authenticated_at is not None
-            and _now() - _aware(authenticated_at) <= max_age
-        ):
-            return
-        raise ReauthenticationRequired(self.reauthentication_methods(user))
+        if not self.recently_authenticated(authenticated_at):
+            raise ReauthenticationRequired(self.reauthentication_methods(user))
 
     def reauthenticate(
         self,
@@ -913,7 +915,6 @@ class MFA:
                 str(user.id),
                 "reauthenticate",
                 "password",
-                correct,
                 None if correct else "invalid_password",
             )
             if not correct:
@@ -962,7 +963,7 @@ class MFA:
         enrollment_id = secrets.token_urlsafe(24)
         expires_at = _now() + timedelta(seconds=ENROLLMENT_TTL)
         self.secondary_storage.set(
-            _ENROLLMENT_KEY.format(digest=_digest(enrollment_id)),
+            _ENROLLMENT_KEY.format(digest=digest(enrollment_id)),
             _Enrollment(
                 user_id=str(user.id),
                 session_id=bound_to,
@@ -988,7 +989,7 @@ class MFA:
 
     def _load_enrollment(self, enrollment_id: str) -> _Enrollment | None:
         raw = self.secondary_storage.get(
-            _ENROLLMENT_KEY.format(digest=_digest(enrollment_id))
+            _ENROLLMENT_KEY.format(digest=digest(enrollment_id))
         )
         if raw is None:
             return None
@@ -1014,32 +1015,26 @@ class MFA:
         self, user: User, *, bound_to: str, enrollment_id: str, code: str
     ) -> tuple[TotpConfirmation, str | None]:
         """Store the factor; also return the revocation marker a first one wrote."""
-        key = _ENROLLMENT_KEY.format(digest=_digest(enrollment_id))
+        key = _ENROLLMENT_KEY.format(digest=digest(enrollment_id))
         enrollment = self._load_enrollment(enrollment_id)
         if (
             enrollment is None
             or enrollment.user_id != str(user.id)
             or enrollment.session_id != bound_to
         ):
-            raise CrossAuthException(
-                "enrollment_not_found", "Start setting up the authenticator again"
-            )
+            raise _enrollment_not_found()
         secret = self.cipher.decrypt(enrollment.secret)
         if secret is None:
-            raise CrossAuthException(
-                "enrollment_not_found", "Start setting up the authenticator again"
-            )
+            raise _enrollment_not_found()
         step = _totp.matching_step(
             secret, code, now=_now(), tolerance=self.config["totp_tolerance"]
         )
         if step is None:
-            self._verified(str(user.id), "enrollment", "totp", False, "invalid_code")
+            self._verified(str(user.id), "enrollment", "totp", "invalid_code")
             raise _invalid_code()
         if self.secondary_storage.pop(key) is None:
-            raise CrossAuthException(
-                "enrollment_not_found", "Start setting up the authenticator again"
-            )
-        self._verified(str(user.id), "enrollment", "totp", True, None)
+            raise _enrollment_not_found()
+        self._verified(str(user.id), "enrollment", "totp", None)
 
         self.hooks.run_before(
             "mfa.factor.create",
@@ -1091,11 +1086,11 @@ class MFA:
         """Start setting up the authenticator a waiting sign-in needs."""
         challenge = self.load_challenge(token)
         if challenge is None or not challenge.enrollment or challenge.passed:
-            raise _invalid_challenge()
+            raise invalid_challenge()
         user = self.accounts_storage.find_user_by_id(challenge.user_id)
         # Only a user's first factor: with one, the sign-in owes its code.
         if user is None or self.storage.list_factors(user.id):
-            raise _invalid_challenge()
+            raise invalid_challenge()
         return self._start_enrollment(
             user, bound_to=_challenge_binding(token), name=name
         )
@@ -1130,17 +1125,17 @@ class MFA:
         Its first code is the sign-in's second factor: the challenge then
         finishes through ``verify_challenge`` without another one.
         """
-        key = _CHALLENGE_KEY.format(digest=_digest(token))
+        key = _CHALLENGE_KEY.format(digest=digest(token))
         # Taken while the code is checked, as verify_challenge takes it.
         challenge = _parse_challenge(self.secondary_storage.pop(key))
         if challenge is None or self.revoked(challenge):
-            raise _invalid_challenge()
+            raise invalid_challenge()
         if not challenge.enrollment or challenge.passed:
             self._put_back(key, challenge)
-            raise _invalid_challenge()
+            raise invalid_challenge()
         user = self.accounts_storage.find_user_by_id(challenge.user_id)
         if user is None or self.storage.list_factors(user.id):
-            raise _invalid_challenge()
+            raise invalid_challenge()
         try:
             confirmation, marker = self._confirm_enrollment(
                 user,
@@ -1162,7 +1157,7 @@ class MFA:
             self.storage.delete_factor(
                 user_id=user.id, factor_id=confirmation.factor.id
             )
-            raise _invalid_challenge()
+            raise invalid_challenge()
         # Confirming the first factor revoked the user's waiting sign-ins.
         # This one goes on under the marker that wrote, not the one stored
         # now, so a revocation since then still ends it. One that ran while
@@ -1208,9 +1203,7 @@ class MFA:
             None,
         )
         if factor is None:
-            raise CrossAuthException(
-                "factor_not_found", "No such factor", status_code=404
-            )
+            raise _factor_not_found()
         self.hooks.run_before(
             "mfa.factor.delete",
             BeforeMFAFactorDeleteEvent(
@@ -1221,9 +1214,7 @@ class MFA:
         # recovery codes with the last factor.
         left = self.storage.delete_factor(user_id=user.id, factor_id=factor.id)
         if left is None:
-            raise CrossAuthException(
-                "factor_not_found", "No such factor", status_code=404
-            )
+            raise _factor_not_found()
         deleted = AfterMFAFactorDeleteEvent(
             user_id=str(user.id),
             factor_id=factor.id,
@@ -1253,7 +1244,7 @@ def _require_one_code(code: str | None, recovery_code: str | None) -> None:
         )
 
 
-def _invalid_challenge() -> CrossAuthException:
+def invalid_challenge() -> CrossAuthException:
     return CrossAuthException(
         "invalid_challenge",
         "This sign-in has expired; sign in again",
@@ -1268,6 +1259,16 @@ def _enrollment_required() -> CrossAuthException:
     )
 
 
+def _enrollment_not_found() -> CrossAuthException:
+    return CrossAuthException(
+        "enrollment_not_found", "Start setting up the authenticator again"
+    )
+
+
+def _factor_not_found() -> CrossAuthException:
+    return CrossAuthException("factor_not_found", "No such factor", status_code=404)
+
+
 def _challenge_binding(token: str) -> str:
     """What an enrollment started by a waiting sign-in is bound to."""
-    return f"challenge:{_digest(token)}"
+    return f"challenge:{digest(token)}"

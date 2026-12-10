@@ -20,9 +20,15 @@ from fastapi import Depends, FastAPI
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
-from cross_auth import OAuthClient, OAuthServer, TokenIssueRequest
-from cross_auth._config import Config
-from cross_auth._storage import AccountsStorage, SecondaryStorage, User
+from cross_auth import (
+    AccountsStorage,
+    Config,
+    OAuthClient,
+    OAuthServer,
+    SecondaryStorage,
+    TokenIssueRequest,
+    User,
+)
 from cross_auth.fastapi import CrossAuth
 from cross_auth.router import AuthRouter
 from cross_auth.social_providers.apple import AppleProvider
@@ -381,7 +387,7 @@ def test_pending_oauth_server_callback_is_refused_after_disabling(
     disabled = build_auth(config=config, oauth_server=None)
     seen: list[str] = []
     for event in ("token.authorization_code", "user.create", "social_account.create"):
-        disabled._context.hooks.register_after(
+        disabled.router.context.hooks.register_after(
             event, lambda _event, name=event: seen.append(name)
         )
 

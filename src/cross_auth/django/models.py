@@ -82,8 +82,8 @@ def _decrypt(value: str | None) -> str | None:
 class ExpiringValue(models.Model):
     """Short-lived OAuth state and provider key caches.
 
-    Values with an ``expires_at`` in the past are treated as missing and are
-    purged as new values are written.
+    Values with an ``expires_at`` in the past are treated as missing. Their
+    rows stay until ``DjangoSecondaryStorage.clear_expired`` deletes them.
     """
 
     key = models.CharField(max_length=255, primary_key=True)

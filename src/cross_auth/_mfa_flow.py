@@ -11,20 +11,16 @@ from __future__ import annotations
 
 import json
 import logging
-import secrets
 from collections.abc import Collection
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Protocol, cast
+from typing import Any, Protocol
 from urllib.parse import parse_qsl
 
 from cross_web import Cookie, HTTPRequest
+from cross_web import Response as CrossWebResponse
 
-from ._authorization_code import (
-    AUTH_CODE_KEY,
-    AUTH_CODE_TTL,
-    AuthorizationCodeGrantData,
-)
+from ._authorization_code import AUTH_CODE_KEY, store_authorization_code
 from ._context import Context
 from ._issuer import _bearer_token
 from ._login import (
@@ -44,10 +40,11 @@ from ._mfa import (
     ReauthenticationRequired,
     TotpConfirmation,
     TotpEnrollment,
-    _digest,
-    _invalid_challenge,
+    aware,
+    digest,
+    invalid_challenge,
 )
-from ._session import SessionMetadata, make_session_cookie, request_metadata
+from ._session import make_session_cookie, request_metadata
 from ._storage import SessionRecord, User
 from ._tokens import TokenIssueRequest
 from .exceptions import CrossAuthException
@@ -180,10 +177,6 @@ def require_mfa(context: Context) -> MFA:
     return context.mfa
 
 
-def _aware(value: datetime) -> datetime:
-    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-
-
 def authenticated_at(context: Context, current: MFASession) -> datetime | None:
     """When the user last proved who they are in this session, or ``None``.
 
@@ -195,9 +188,9 @@ def authenticated_at(context: Context, current: MFASession) -> datetime | None:
     """
     times: list[datetime] = []
     if current.login_method != DEVICE_LOGIN_METHOD:
-        times.append(_aware(current.signed_in_at))
+        times.append(aware(current.signed_in_at))
     raw = context.secondary_storage.get(
-        _REAUTH_KEY.format(digest=_digest(current.session_id))
+        _REAUTH_KEY.format(digest=digest(current.session_id))
     )
     if raw is not None:
         times.append(datetime.fromisoformat(raw))
@@ -239,7 +232,7 @@ def reauthenticate(
     )
     now = datetime.now(tz=timezone.utc)
     context.secondary_storage.set(
-        _REAUTH_KEY.format(digest=_digest(current.session_id)),
+        _REAUTH_KEY.format(digest=digest(current.session_id)),
         now.isoformat(),
         ttl=max(int((until - now).total_seconds()), 1),
     )
@@ -308,11 +301,11 @@ def get_pending_mfa(context: Context, token: str | None) -> PendingMFA | None:
         return None
     if challenge.passed is not None:
         return PendingMFA(methods=[], enrolled=True)
-    state = mfa.status(challenge.user_id)
-    methods = sorted({factor.type for factor in state.factors})
-    if state.recovery_codes_remaining:
-        methods.append("recovery_code")
-    return PendingMFA(methods=methods, enrollment_required=challenge.enrollment)
+    factors = mfa.storage.list_factors(challenge.user_id)
+    return PendingMFA(
+        methods=mfa.methods(challenge.user_id, factors),
+        enrollment_required=challenge.enrollment,
+    )
 
 
 def _may_set_up(context: Context, token: str) -> Challenge:
@@ -325,7 +318,7 @@ def _may_set_up(context: Context, token: str) -> Challenge:
     """
     challenge = require_mfa(context).load_challenge(token)
     if challenge is None:
-        raise _invalid_challenge()
+        raise invalid_challenge()
     context.check_user_id_can_authenticate(challenge.user_id)
     return challenge
 
@@ -409,7 +402,7 @@ def enrolling_challenge(
     challenge = require_mfa(context).load_challenge(token) if token else None
     if challenge is None or not challenge.enrollment or challenge.passed:
         return None
-    if current is not None and _aware(current.signed_in_at) > challenge.started_at:
+    if current is not None and aware(current.signed_in_at) > challenge.started_at:
         return None
     return token
 
@@ -464,33 +457,28 @@ def browser_challenge(
     )
 
 
-def _metadata(data: dict[str, Any]) -> SessionMetadata | None:
-    metadata = data.get("metadata")
-    return None if metadata is None else cast(SessionMetadata, metadata)
-
-
 @dataclass(frozen=True)
 class Finished:
     """What finishing a challenge produced."""
 
-    response: Response
+    response: CrossWebResponse
+    # The challenge that was finished, and the method that passed it.
+    challenge: Challenge
+    mfa_method: str
     # Set for bearer sign-ins.
     token: str | None = None
     record: SessionRecord | None = None
     user: User | None = None
-    # The challenge that was finished, and the method that passed it.
-    challenge: Challenge | None = None
-    mfa_method: str | None = None
 
 
-def _wants_json(request: HTTPRequest) -> bool:
+def wants_json(request: HTTPRequest) -> bool:
     content_type = request.content_type or ""
     accept = request.headers.get("accept") or request.headers.get("Accept") or ""
     return "json" in content_type or "application/json" in accept
 
 
 def _navigate(request: HTTPRequest, url: str, cookies: list[Cookie]) -> Response:
-    if _wants_json(request):
+    if wants_json(request):
         return Response(
             status_code=200,
             body=json.dumps({"redirect_to": url}),
@@ -525,10 +513,9 @@ def finish_challenge(
     challenge, method = mfa.verify_challenge(
         token, kinds=kinds, code=code, recovery_code=recovery_code
     )
-    finished = _complete(
+    return _complete(
         request, context, challenge, method, login=login, response=response
     )
-    return replace(finished, challenge=challenge, mfa_method=method)
 
 
 def _unless_revoked(context: Context, mfa: MFA, challenge: Challenge) -> AfterIssue:
@@ -548,7 +535,7 @@ def _unless_revoked(context: Context, mfa: MFA, challenge: Challenge) -> AfterIs
             context.session_storage.revoke(
                 record.id, revoked_at=datetime.now(tz=timezone.utc)
             )
-        raise _invalid_challenge()
+        raise invalid_challenge()
 
     return check
 
@@ -576,7 +563,7 @@ def _complete(
             session_config=context.session_config,
             check_user=context.check_user_id_can_authenticate,
             max_age=data.get("max_age"),
-            metadata=_metadata(data),
+            metadata=data.get("metadata"),
             login_method=challenge.login_method,
             mfa=mfa,
             mfa_method=method,
@@ -596,6 +583,8 @@ def _complete(
                     "Cache-Control": "no-store",
                 },
             ),
+            challenge=challenge,
+            mfa_method=method,
             token=session_token,
             record=record,
         )
@@ -603,7 +592,7 @@ def _complete(
     if challenge.kind == "token":
         user = context.accounts_storage.find_user_by_id(challenge.user_id)
         if user is None:
-            raise _invalid_challenge()
+            raise invalid_challenge()
         issued = context.issue_token_result(
             TokenIssueRequest(
                 user_id=challenge.user_id,
@@ -644,7 +633,8 @@ def _complete(
                     "Pragma": "no-cache",
                 },
             ),
-            token=issued.token,
+            challenge=challenge,
+            mfa_method=method,
         )
 
     if challenge.kind == "authorization_code":
@@ -661,10 +651,9 @@ def _complete(
                 "invalid_redirect_uri",
                 "Callback is no longer registered for this client",
             )
-        auth_code = secrets.token_urlsafe(32)
-        grant = AuthorizationCodeGrantData(
+        auth_code = store_authorization_code(
+            context.secondary_storage,
             user_id=challenge.user_id,
-            expires_at=datetime.now(tz=timezone.utc) + AUTH_CODE_TTL,
             client_id=data["client_id"],
             redirect_uri=data["redirect_uri"],
             code_challenge=data["code_challenge"],
@@ -672,77 +661,70 @@ def _complete(
             login_method=challenge.login_method,
             mfa_method=method,
         )
-        code_key = AUTH_CODE_KEY.format(code=auth_code)
-        context.secondary_storage.set(
-            code_key,
-            grant.model_dump_json(),
-            ttl=int(AUTH_CODE_TTL.total_seconds()),
-        )
         # As for a session: asked once the code is stored.
         if mfa.revoked(challenge):
-            context.secondary_storage.delete(code_key)
-            raise _invalid_challenge()
+            context.secondary_storage.delete(AUTH_CODE_KEY.format(code=auth_code))
+            raise invalid_challenge()
         params = {"code": auth_code}
         if data.get("state"):
             params["state"] = data["state"]
         redirect = Response.redirect(data["redirect_uri"], query_params=params)
         location = (redirect.headers or {})["Location"]
-        return Finished(_navigate(request, location, clear))
+        return Finished(
+            _navigate(request, location, clear), challenge=challenge, mfa_method=method
+        )
 
     if challenge.kind == "framework":
         # A framework that logs users in itself, such as Django's password
         # login, finishes the sign-in from the data it stored.
         user = context.accounts_storage.find_user_by_id(challenge.user_id)
         if user is None:
-            raise _invalid_challenge()
+            raise invalid_challenge()
         # Asked again, as every other kind does: the user may have been
         # refused since the challenge started.
         context.check_user_can_authenticate(user)
-        return Finished(Response(status_code=204, cookies=clear), user=user)
+        return Finished(
+            Response(status_code=204, cookies=clear),
+            challenge=challenge,
+            mfa_method=method,
+            user=user,
+        )
 
     # "browser" (an OAuth callback) and "cookie" (the application's login()).
     next_url = data.get("next_url") or context.default_next_url
     if login is not None:
         user = context.accounts_storage.find_user_by_id(challenge.user_id)
         if user is None:
-            raise _invalid_challenge()
+            raise invalid_challenge()
         context.check_user_can_authenticate(user)
-        logged_in = cast(
-            Response,
-            login.login(
-                user,
-                response=_navigate(request, next_url, []),
-                login_method=challenge.login_method or "",
-                mfa_method=method,
-            ),
+        logged_in = login.login(
+            user,
+            response=_navigate(request, next_url, []),
+            login_method=challenge.login_method or "",
+            mfa_method=method,
         )
         logged_in.cookies = [*(logged_in.cookies or []), *clear]
-        return Finished(logged_in, user=user)
+        return Finished(logged_in, challenge=challenge, mfa_method=method, user=user)
 
     assert context.session_storage is not None
     # The navigation, or the caller's response, is the login's response, so a
     # login hook's changes to it reach the browser, as without 2FA.
-    response = cast(
-        Response,
-        login_with_session(
-            challenge.user_id,
-            response=response
-            if response is not None
-            else _navigate(request, next_url, []),
-            hooks=context.hooks,
-            session_storage=context.session_storage,
-            session_config=context.session_config,
-            check_user=context.check_user_id_can_authenticate,
-            metadata=_metadata(data)
-            or request_metadata(request, context.session_config),
-            login_method=challenge.login_method,
-            mfa=mfa,
-            mfa_method=method,
-            after_issue=unless_revoked,
-        ),
+    logged_in = login_with_session(
+        challenge.user_id,
+        response=response if response is not None else _navigate(request, next_url, []),
+        hooks=context.hooks,
+        session_storage=context.session_storage,
+        session_config=context.session_config,
+        check_user=context.check_user_id_can_authenticate,
+        metadata=data.get("metadata")
+        or request_metadata(request, context.session_config),
+        login_method=challenge.login_method,
+        mfa=mfa,
+        mfa_method=method,
+        after_issue=unless_revoked,
     )
-    response.cookies = [*(response.cookies or []), *clear]
-    return Finished(response)
+    logged_in.cookies = [*(logged_in.cookies or []), *clear]
+    return Finished(logged_in, challenge=challenge, mfa_method=method)
 
 
 # Route handlers --------------------------------------------------------------
@@ -933,12 +915,7 @@ def remove_handler(
         return error_response(error)
 
 
-def verify_handler(
-    request: HTTPRequest,
-    context: Context,
-    *,
-    login: BrowserLogin | None = None,
-) -> Response:
+def verify_handler(request: HTTPRequest, context: Context) -> CrossWebResponse:
     """POST /mfa/verify — finish a sign-in that is waiting for its second factor.
 
     The challenge comes from the body's ``challenge`` or the challenge
@@ -952,7 +929,7 @@ def verify_handler(
             mfa.challenge_cookie
         )
         if not token:
-            raise _invalid_challenge()
+            raise invalid_challenge()
         return finish_challenge(
             request,
             context,
@@ -960,10 +937,9 @@ def verify_handler(
             kinds=VERIFY_ROUTE_KINDS,
             code=_optional_str(fields, "code"),
             recovery_code=_optional_str(fields, "recovery_code"),
-            login=login,
         ).response
     except CrossAuthException as error:
-        if not _wants_json(request) and mfa.verify_url is not None:
+        if not wants_json(request) and mfa.verify_url is not None:
             redirect = Response.redirect(
                 mfa.verify_url, query_params={"error": error.error}
             )

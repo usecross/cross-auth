@@ -5,6 +5,7 @@ class CrossAuthException(Exception):
         error_description: str | None = None,
         status_code: int = 400,
     ) -> None:
+        super().__init__(error)
         self.error = error
         self.error_description = error_description
         self.status_code = status_code

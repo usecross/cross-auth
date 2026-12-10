@@ -168,18 +168,16 @@ def list_sessions(
     """
     status = request.query_params.get("status", "active")
     if status not in STATUS_FILTERS:
-        error = Response.error(
+        return Response.error(
             "invalid_request",
             error_description="status must be one of " + ", ".join(STATUS_FILTERS),
         )
-        return error
     limit = _parse_limit(request.query_params.get("limit"))
     if limit is None:
-        error = Response.error(
+        return Response.error(
             "invalid_request",
             error_description=f"limit must be an integer from 1 to {MAX_PAGE_SIZE}",
         )
-        return error
     now = datetime.now(tz=timezone.utc)
     try:
         result = _session_storage(context).list_for_user(
@@ -191,8 +189,7 @@ def list_sessions(
             cursor=request.query_params.get("cursor"),
         )
     except InvalidCursorError:
-        error = Response.error("invalid_request", error_description="Invalid cursor")
-        return error
+        return Response.error("invalid_request", error_description="Invalid cursor")
 
     current_id = str(current.record.id)
     session_list = SessionList(
@@ -221,12 +218,11 @@ def revoke_session(
         user_id=current.record.user_id,
     )
     if session is None:
-        error = Response.error(
+        return Response.error(
             "session_not_found",
             error_description="Session not found",
             status_code=404,
         )
-        return error
     try:
         revoke_user_session(
             session,

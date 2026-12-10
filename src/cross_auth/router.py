@@ -1,10 +1,9 @@
-import logging
 import warnings
 from collections.abc import Callable
 from functools import partial
 from typing import Any, Self
 
-from cross_web import HTTPRequest, Response
+from cross_web import HTTPRequest
 from fastapi import APIRouter
 
 from ._auth_flow import (
@@ -32,8 +31,6 @@ from ._storage import MFAStorage, SessionStorage
 from .hooks import HookRegistry
 from .social_providers.oauth import OAuth2Provider
 
-logger = logging.getLogger(__name__)
-
 _TRUSTED_ORIGINS_DEPRECATION = (
     "trusted_origins has no effect and will be removed in a future release. "
     "It does not configure CORS or CSRF protection; configure those in your "
@@ -41,19 +38,10 @@ _TRUSTED_ORIGINS_DEPRECATION = (
 )
 
 
-FlowHandler = Callable[..., Response]
-
-
 def _provider_routes(
     provider: OAuth2Provider, *, cookie_auth: bool, oauth_server: bool
 ) -> list[Route]:
     prefix = f"/{provider.id}"
-
-    def bound(
-        handler: FlowHandler,
-    ) -> Callable[..., Response]:
-        return partial(handler, provider)
-
     routes: list[Route] = []
 
     if cookie_auth:
@@ -61,7 +49,7 @@ def _provider_routes(
             Route(
                 path=f"{prefix}/login",
                 methods=["GET"],
-                function=bound(start_session_flow),
+                function=partial(start_session_flow, provider),
                 operation_id=f"{provider.id}_login",
             )
         )
@@ -71,19 +59,19 @@ def _provider_routes(
             Route(
                 path=f"{prefix}/connect",
                 methods=["GET"],
-                function=bound(start_connect_flow),
+                function=partial(start_connect_flow, provider),
                 operation_id=f"{provider.id}_connect",
             ),
             Route(
                 path=f"{prefix}/social-accounts",
                 methods=["DELETE"],
-                function=bound(disconnect_provider),
+                function=partial(disconnect_provider, provider),
                 operation_id=f"{provider.id}_disconnect",
             ),
             Route(
                 path=f"{prefix}/social-accounts/{{social_account_id}}",
                 methods=["DELETE"],
-                function=bound(disconnect_provider),
+                function=partial(disconnect_provider, provider),
                 operation_id=f"{provider.id}_disconnect_account",
                 path_parameters=[
                     {
@@ -102,7 +90,7 @@ def _provider_routes(
             Route(
                 path=f"{prefix}/authorize",
                 methods=["GET"],
-                function=bound(start_token_flow),
+                function=partial(start_token_flow, provider),
                 operation_id=f"{provider.id}_authorize",
             )
         )
@@ -114,13 +102,13 @@ def _provider_routes(
             Route(
                 path=f"{prefix}/callback",
                 methods=["GET"],
-                function=bound(handle_callback),
+                function=partial(handle_callback, provider),
                 operation_id=f"{provider.id}_callback",
             ),
             Route(
                 path=f"{prefix}/callback",
                 methods=["POST"],  # POST for Apple (response_mode=form_post)
-                function=bound(handle_callback),
+                function=partial(handle_callback, provider),
                 operation_id=f"{provider.id}_callback_post",
                 read_form_data=True,
             ),
@@ -133,14 +121,14 @@ def _provider_routes(
                 Route(
                     path=f"{prefix}/link",
                     methods=["POST"],
-                    function=bound(start_link_flow),
+                    function=partial(start_link_flow, provider),
                     operation_id=f"{provider.id}_link",
                     read_body=True,
                 ),
                 Route(
                     path=f"{prefix}/finalize-link",
                     methods=["POST"],
-                    function=bound(finalize_link),
+                    function=partial(finalize_link, provider),
                     operation_id=f"{provider.id}_finalize_link",
                     read_body=True,
                 ),
@@ -214,9 +202,9 @@ class AuthRouter(APIRouter):
         self.context = setup.context
 
         oauth_server = setup.context.oauth_server
-        provider_routes: list[Route] = []
+        routes: list[Route] = []
         for provider in setup.providers:
-            provider_routes.extend(
+            routes.extend(
                 _provider_routes(
                     provider,
                     cookie_auth=setup.context.cookie_auth_enabled,
@@ -224,7 +212,7 @@ class AuthRouter(APIRouter):
                 )
             )
         if setup.context.session_storage is not None:
-            provider_routes.append(
+            routes.append(
                 Route(
                     path="/logout",
                     methods=["POST"],
@@ -258,15 +246,15 @@ class AuthRouter(APIRouter):
                     },
                 )
             )
-            provider_routes.extend(session_routes())
+            routes.extend(session_routes())
             if setup.context.mfa is not None:
-                provider_routes.extend(mfa_routes())
+                routes.extend(mfa_routes())
         if self.issuer is not None and oauth_server is not None:
-            provider_routes.extend(
+            routes.extend(
                 self.issuer.routes(password_grant=oauth_server.password_grant)
             )
 
-        for route in provider_routes:
+        for route in routes:
             self.add_api_route(
                 route.path,
                 route.to_fastapi_endpoint(setup.context),

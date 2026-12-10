@@ -12,8 +12,7 @@ from typing import Any, get_args
 
 import pytest
 
-from cross_auth import SecondaryStorage
-from cross_auth._context import Context
+from cross_auth import Context
 from cross_auth._native import resolve_id_token_user
 from cross_auth.exceptions import CrossAuthException
 from cross_auth.hooks._types import HookEventName
@@ -21,22 +20,7 @@ from cross_auth.social_providers.github import GitHubProvider
 from cross_auth.social_providers.oauth import OAuth2Exception
 from cross_auth.social_providers.oidc import OIDCProvider
 
-VALID_TOKEN = "valid-id-token"
-
-
-class StubOIDCProvider(OIDCProvider):
-    id = "stub"
-
-    def __init__(self, claims: dict[str, Any]):
-        super().__init__(client_id="stub-client")
-        self.claims = claims
-
-    def validate_id_token(
-        self, id_token: str, secondary_storage: SecondaryStorage
-    ) -> dict[str, Any]:
-        if id_token != VALID_TOKEN:
-            raise OAuth2Exception(error="invalid_token", error_description="bad token")
-        return dict(self.claims)
+from .conftest import VALID_TOKEN, StubOIDCProvider
 
 
 def _sign_in(context: Context, provider: OIDCProvider, **kwargs: Any):

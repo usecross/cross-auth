@@ -11,6 +11,9 @@ dependencies = [
     "bcrypt>=4.0.0",
     "PyJWT[crypto]>=2.10.1",
     "httpx>=0.28.1",
+    # The storage protocols use its Protocol, whose isinstance checks look
+    # attributes up statically on every supported Python, as typing does from 3.12.
+    "typing-extensions>=4.6.0",
 ]
 
 [project.optional-dependencies]

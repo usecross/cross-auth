@@ -32,17 +32,15 @@ from tests.conftest import SocialAccount
 from .conftest import (
     LEGACY_APP_OAUTH_SERVER,
     FakeProvider,
+    add_other_user,
+    all_social_accounts,
+    client_for,
+    connect,
+    finalize_link,
     mock_token_and_userinfo,
+    obtain_link_code,
+    start_link,
     start_provider_auth,
-)
-from .test_identity_hooks import (
-    _add_other_user,
-    _all_social_accounts,
-    _client,
-    _connect,
-    _finalize_link,
-    _link_code,
-    _start_link,
 )
 from ..conftest import legacy_password_grant
 
@@ -114,10 +112,10 @@ def test_social_account_update_hook_cannot_change_the_stored_account(
     field: str,
     value: object,
 ):
-    _add_other_user(accounts_storage)
+    add_other_user(accounts_storage)
     mock_token_and_userinfo(email="test@example.com", provider_user_id="connect-id")
-    with _client(auth) as client:
-        assert _connect(client).status_code == 302
+    with client_for(auth) as client:
+        assert connect(client).status_code == 302
         [account] = accounts_storage.data["test"].social_accounts
         original = (account.id, account.user_id, account.is_login_method)
         effects: list[object] = []
@@ -129,7 +127,7 @@ def test_social_account_update_hook_cannot_change_the_stored_account(
                 # ``field`` is parametrized.
                 setattr(event.social_account, field, value)
 
-        result = _run(lambda: _connect(client))
+        result = _run(lambda: connect(client))
 
     assert (account.id, account.user_id, account.is_login_method) == original
     assert accounts_storage.data["test"].social_accounts == [account]
@@ -160,7 +158,7 @@ def test_callback_hook_cannot_change_the_provider_id(
     auth.after("oauth.callback")(effects.append)
 
     mock_token_and_userinfo(email="new@example.com", provider_user_id="new-id")
-    with _client(auth) as client:
+    with client_for(auth) as client:
         _, state = start_provider_auth(client, "/fake/login")
         result = _run(
             lambda: client.get("/fake/callback", params={"code": "c", "state": state})
@@ -196,14 +194,14 @@ def test_callback_hook_cannot_trust_the_provider_email(
     mock_token_and_userinfo(
         email="test@example.com", email_verified=None, provider_user_id="new-id"
     )
-    with _client(auth) as client:
+    with client_for(auth) as client:
         _, state = start_provider_auth(client, "/fake/login")
         result = _run(
             lambda: client.get("/fake/callback", params={"code": "c", "state": state})
         )
 
     _assert_provider_unchanged(provider, trust_email=False)
-    assert _all_social_accounts(accounts_storage) == []
+    assert all_social_accounts(accounts_storage) == []
     assert session_storage.records == {}
     _assert_rejected(result, deny=deny)
 
@@ -225,7 +223,7 @@ def test_callback_hook_cannot_return_a_different_provider(
     )
 
     mock_token_and_userinfo(email="new@example.com", provider_user_id="new-id")
-    with _client(auth) as client:
+    with client_for(auth) as client:
         _, state = start_provider_auth(client, "/fake/login")
         with pytest.raises(ValueError, match="cannot change the provider"):
             client.get("/fake/callback", params={"code": "c", "state": state})
@@ -243,7 +241,7 @@ def test_authorize_hook_cannot_change_the_provider(
         with _attempt(deny=deny):
             event.provider.id = "other-provider"
 
-    with _client(auth) as client:
+    with client_for(auth) as client:
         result = _run(lambda: client.get("/fake/authorize", params=_AUTHZ_PARAMS))
 
     _assert_provider_unchanged(fake_provider, trust_email=False)
@@ -269,7 +267,7 @@ def test_link_hook_cannot_change_the_signed_in_user(
     effects: list[object] = []
     auth.after("oauth.link")(effects.append)
 
-    with _client(auth) as client:
+    with client_for(auth) as client:
         result = _run(lambda: _link_response(client))
 
     assert user.id == "test"
@@ -298,7 +296,7 @@ def test_finalize_link_hook_cannot_change_the_signed_in_user(
 ):
     auth = build_auth(config={"account_linking": {"enabled": True}})
     user = accounts_storage.data["test"]
-    _add_other_user(accounts_storage)
+    add_other_user(accounts_storage)
 
     @auth.before("oauth.finalize_link")
     def change_user(event) -> None:
@@ -310,12 +308,12 @@ def test_finalize_link_hook_cannot_change_the_signed_in_user(
     auth.after("oauth.finalize_link")(effects.append)
 
     mock_token_and_userinfo(email="test@example.com", provider_user_id="linked-id")
-    with _client(auth) as client:
-        link_code = _link_code(client)
-        result = _run(lambda: _finalize_link(client, link_code))
+    with client_for(auth) as client:
+        link_code = obtain_link_code(client)
+        result = _run(lambda: finalize_link(client, link_code))
 
     assert user.id == "test"
-    assert _all_social_accounts(accounts_storage) == []
+    assert all_social_accounts(accounts_storage) == []
     assert effects == []
     _assert_rejected(result, deny=deny)
 
@@ -329,7 +327,7 @@ def test_password_hook_cannot_change_the_user(
 ):
     auth = build_auth(oauth_server=LEGACY_APP_OAUTH_SERVER)
     user = accounts_storage.data["test"]
-    other = _add_other_user(accounts_storage)
+    other = add_other_user(accounts_storage)
 
     @auth.before("token.password")
     def change_user(event) -> None:
@@ -340,7 +338,7 @@ def test_password_hook_cannot_change_the_user(
     auth.before("login")(effects.append)
     auth.after("token.password")(effects.append)
 
-    with _client(auth) as client:
+    with client_for(auth) as client:
         result = _run(lambda: _password_grant(client))
 
     assert user.id == "test"
@@ -377,7 +375,7 @@ def test_disconnect_hook_cannot_change_the_user_or_account(
         id="fake-account", user_id="test", provider="fake", provider_user_id="fake-1"
     )
     user.social_accounts.append(account)
-    _add_other_user(accounts_storage)
+    add_other_user(accounts_storage)
 
     def mutate(event) -> None:
         with _attempt(deny=deny):
@@ -387,7 +385,7 @@ def test_disconnect_hook_cannot_change_the_user_or_account(
                 event.social_account.user_id = "other"
 
     auth.before("oauth.disconnect")(mutate)
-    with _client(auth) as client:
+    with client_for(auth) as client:
         result = _run(
             lambda: client.delete(
                 "/fake/social-accounts", headers={"Authorization": "Bearer test"}
@@ -410,13 +408,13 @@ def test_link_and_password_hooks_cannot_return_replacement_events(
         config={"account_linking": {"enabled": True}},
         oauth_server=LEGACY_APP_OAUTH_SERVER,
     )
-    other = _add_other_user(accounts_storage)
+    other = add_other_user(accounts_storage)
     auth.before("oauth.link")(lambda event: replace(event, user=other))
     auth.before("token.password")(lambda event: replace(event, user=other))
     logins: list[object] = []
     auth.before("login")(logins.append)
 
-    with _client(auth) as client:
+    with client_for(auth) as client:
         with pytest.raises(TypeError, match="oauth.link before hooks must return None"):
             _link_response(client)
         with pytest.raises(
@@ -445,8 +443,8 @@ def test_link_hook_sees_the_original_numeric_user_id(
         with contextlib.suppress(FrozenInstanceError):
             event.user.id = "1"
 
-    with _client(auth) as client:
-        state = _start_link(client)
+    with client_for(auth) as client:
+        state = start_link(client)
 
     assert seen == [1]
     assert user.id == 1
@@ -467,13 +465,13 @@ def test_finalize_link_hook_cannot_return_a_string_for_a_numeric_user_id(
     )
 
     mock_token_and_userinfo(email="test@example.com", provider_user_id="linked-id")
-    with _client(auth) as client:
-        link_code = _link_code(client)
+    with client_for(auth) as client:
+        link_code = obtain_link_code(client)
         with pytest.raises(ValueError, match="cannot change the user"):
-            _finalize_link(client, link_code)
+            finalize_link(client, link_code)
 
     assert user.id == 1
-    assert _all_social_accounts(accounts_storage) == []
+    assert all_social_accounts(accounts_storage) == []
 
 
 # --- raw identity claims in user_info ---------------------------------------
@@ -537,7 +535,7 @@ def test_signup_hooks_cannot_rewrite_raw_identity_claims(
     auth.after("user.create")(effects.append)
 
     mock_token_and_userinfo(email="new@example.com", provider_user_id="new-id")
-    with _client(auth) as client:
+    with client_for(auth) as client:
         _, state = start_provider_auth(client, "/fake/login")
         result = _run(
             lambda: client.get("/fake/callback", params={"code": "c", "state": state})
@@ -567,9 +565,9 @@ def test_social_account_hooks_cannot_rewrite_raw_identity_claims(
     in_place: bool,
 ):
     mock_token_and_userinfo(email="test@example.com", provider_user_id="connect-id")
-    with _client(auth) as client:
+    with client_for(auth) as client:
         if event_name == "social_account.update":
-            assert _connect(client).status_code == 302
+            assert connect(client).status_code == 302
         writes: list[object] = []
         for method in ("create_social_account", "update_social_account"):
             monkeypatch.setattr(
@@ -578,7 +576,7 @@ def test_social_account_hooks_cannot_rewrite_raw_identity_claims(
                 lambda *args, **kwargs: writes.append(kwargs["user_info"]),
             )
         auth.before(event_name)(_raw_claim_hook(key, value, in_place=in_place))
-        result = _run(lambda: _connect(client))
+        result = _run(lambda: connect(client))
 
     assert writes == []
     assert isinstance(result, ValueError), result
@@ -601,12 +599,12 @@ def test_finalize_link_hook_cannot_rewrite_raw_identity_claims(
     auth.before("social_account.create")(effects.append)
 
     mock_token_and_userinfo(email="test@example.com", provider_user_id="linked-id")
-    with _client(auth) as client:
-        link_code = _link_code(client)
-        result = _run(lambda: _finalize_link(client, link_code))
+    with client_for(auth) as client:
+        link_code = obtain_link_code(client)
+        result = _run(lambda: finalize_link(client, link_code))
 
     assert effects == []
-    assert _all_social_accounts(accounts_storage) == []
+    assert all_social_accounts(accounts_storage) == []
     assert isinstance(result, ValueError), result
     assert "user_info id, email or email_verified" in str(result)
 
@@ -646,7 +644,7 @@ def test_custom_claim_mapping_and_profile_metadata_keep_working(
         return replace(event, extra_fields={"full_name": event.user_info["name"]})
 
     mock_token_and_userinfo(email="alice@example.com", provider_user_id="alice")
-    with _client(auth) as client:
+    with client_for(auth) as client:
         _, state = start_provider_auth(client, "/fake/login")
         resp = client.get("/fake/callback", params={"code": "c", "state": state})
 

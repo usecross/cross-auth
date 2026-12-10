@@ -11,8 +11,8 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
+from cross_auth import Context
 from cross_auth._accounts import _create_social_account, _create_user_with_identity
-from cross_auth._context import Context
 from cross_auth._login import issue_bearer_session
 from cross_auth.hooks import HookRegistry
 from tests.conftest import MemoryStorage

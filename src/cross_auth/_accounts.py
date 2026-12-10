@@ -31,6 +31,16 @@ def _same_id(left: object, right: object) -> bool:
     return str(left) == str(right)
 
 
+# The standard identity claims of ``UserInfo``. The rest of ``user_info`` is
+# profile metadata hooks may adjust, but storage adapters may read these keys.
+_RAW_IDENTITY_CLAIMS = ("id", "email", "email_verified")
+_RAW_IDENTITY_CLAIMS_TEXT = "the user_info id, email or email_verified"
+
+
+def _raw_identity_claims(user_info: Mapping[str, object]) -> dict[str, object]:
+    return {key: user_info[key] for key in _RAW_IDENTITY_CLAIMS if key in user_info}
+
+
 class _CredentialFields(TypedDict):
     access_token: str | None
     refresh_token: str | None
@@ -404,16 +414,6 @@ def _update_social_account(
     return updated_social_account
 
 
-# The standard identity claims of ``UserInfo``. The rest of ``user_info`` is
-# profile metadata hooks may adjust, but storage adapters may read these keys.
-_RAW_IDENTITY_CLAIMS = ("id", "email", "email_verified")
-_RAW_IDENTITY_CLAIMS_TEXT = "the user_info id, email or email_verified"
-
-
-def _raw_identity_claims(user_info: Mapping[str, object]) -> dict[str, object]:
-    return {key: user_info[key] for key in _RAW_IDENTITY_CLAIMS if key in user_info}
-
-
 @dataclass(frozen=True)
 class VerifiedIdentityGuard:
     provider: ProviderSnapshot
@@ -549,7 +549,7 @@ def resolve_or_create_user(
     before auto-linking gives them a new way to sign in, and again once it has;
     a new user is checked once created.
     """
-    if social_account:
+    if social_account is not None:
         # A user who may not sign in gets nothing stored for this sign-in:
         # their identity keeps its tokens and its update hooks do not run.
         if context.user_can_authenticate is not None:

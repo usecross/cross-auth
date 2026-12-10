@@ -14,7 +14,4 @@ def decrypt(value: str) -> str | None:
     return value.removeprefix(PREFIX)[::-1]
 
 
-def not_a_function() -> None: ...
-
-
 NOT_CALLABLE = "text"

@@ -33,8 +33,8 @@ the first factor passed; ``mfa_verified`` means a full sign-in.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from dataclasses import dataclass
+from datetime import datetime
 from functools import wraps
 from inspect import iscoroutinefunction
 from typing import Any, TypeVar, cast
@@ -43,7 +43,6 @@ from weakref import WeakKeyDictionary
 
 from asgiref.sync import sync_to_async
 from cross_web import HTTPRequest
-from cross_web.request._django import DjangoHTTPRequestAdapter
 from django.conf import settings
 from django.contrib.auth import (
     BACKEND_SESSION_KEY,
@@ -85,10 +84,11 @@ from cross_auth._mfa import (
     MFAStatus,
     TotpConfirmation,
     TotpEnrollment,
+    invalid_challenge,
 )
 from cross_auth._mfa_flow import MFASession, PendingMFA
 from cross_auth.exceptions import CrossAuthException, MFARequired
-from cross_auth.hooks import AfterLoginEvent, BeforeLoginEvent, HookRegistry
+from cross_auth.hooks import HookRegistry
 from cross_auth.utils._response import Response as FlowResponse
 
 from . import signals
@@ -100,6 +100,7 @@ from .sessions import revoke_other_sessions as _revoke_other_sessions
 from .storage import DjangoUser
 from .views import (
     DjangoLogin,
+    _FormRequestAdapter,
     _auth_view,
     _context,
     _current_user,
@@ -132,44 +133,11 @@ class _Hooks:
         self.hooks = HookRegistry()
 
 
-class _LoginSignals(_Hooks):
-    """Sends the login signals around the verify view's provider login."""
-
-    def __init__(self, request: HttpRequest) -> None:
-        super().__init__()
-        self.request = request
-
-    def login_hooks(self, user: DjangoUser) -> HookRegistry:
-        sender = get_user_model()
-
-        def before(event: BeforeLoginEvent) -> None:
-            signals.before_login.send(
-                sender=sender,
-                request=self.request,
-                provider=event.login_method,
-                user_id=event.user_id,
-                email=user.email,
-            )
-
-        def after(event: AfterLoginEvent) -> None:
-            signals.after_login.send(
-                sender=sender,
-                request=self.request,
-                provider=event.login_method,
-                user=user.native,
-            )
-
-        hooks = HookRegistry()
-        hooks.register_before("login", before)
-        hooks.register_after("login", after)
-        return hooks
-
-
-def _mfa_context(request: HttpRequest, bridge: _Hooks | None = None) -> Context:
+def _mfa_context(request: HttpRequest) -> Context:
     """The core context, which must have 2FA on."""
     if get_settings().mfa is None:
         raise Http404("Two-factor authentication is not enabled")
-    return _context(request, bridge or _Hooks(), check_atomic=False)
+    return _context(request, _Hooks(), check_atomic=False)
 
 
 def _revoke_challenges(request: HttpRequest, user_id: str) -> None:
@@ -190,21 +158,22 @@ def _revoke_challenges(request: HttpRequest, user_id: str) -> None:
 class _Pending:
     """A login the guard took back, waiting for MFAMiddleware."""
 
-    challenge: str | None
-    methods: list[str] = field(default_factory=list)
+    challenge: str
+    methods: list[str]
     # The user has no authenticator and sets one up on the verify page.
-    enrollment_required: bool = False
-    cookie_name: str = "mfa_challenge"
-    cookie_max_age: int = 300
-    # Set instead of a challenge when the login is refused outright, such as
-    # for a user the accounts storage does not return.
-    error: CrossAuthException | None = None
+    enrollment_required: bool
+    cookie_name: str
+    cookie_max_age: int
 
 
 # Keyed by the request's session, not the request: a view may hand ``login()``
 # a wrapper around the request, as Django REST framework's views do, and the
 # middleware sees the request itself. Both have the one session.
-_pending: WeakKeyDictionary[SessionBase, _Pending] = WeakKeyDictionary()
+# An exception stands for a login that is refused outright, such as for a
+# user the accounts storage does not return.
+_pending: WeakKeyDictionary[SessionBase, _Pending | CrossAuthException] = (
+    WeakKeyDictionary()
+)
 
 
 def _already_signed_in(
@@ -274,6 +243,7 @@ def _guard(
             session.flush()
         if isinstance(stopped, MFARequired):
             started = mfa.start_challenge(stopped, kind="framework", data=data)
+            assert started.challenge is not None
             pending = _Pending(
                 challenge=started.challenge,
                 methods=started.methods,
@@ -282,7 +252,7 @@ def _guard(
                 cookie_max_age=mfa.challenge_ttl,
             )
         elif isinstance(stopped, CrossAuthException):
-            pending = _Pending(challenge=None, error=stopped)
+            pending = stopped
         else:
             raise
     _pending[session] = pending
@@ -324,10 +294,11 @@ def _with_query(url: str, query: str) -> str:
     return urlunsplit(parts._replace(query=joined))
 
 
-def _wants_json(request: HttpRequest) -> bool:
-    return "json" in (request.content_type or "") or "application/json" in (
-        request.headers.get("Accept") or ""
-    )
+def _see_other(url: str) -> HttpResponse:
+    """A redirect the browser follows with a GET, whatever it has just posted."""
+    response = HttpResponseRedirect(url)
+    response.status_code = 303
+    return response
 
 
 def _secure(request: HttpRequest) -> bool:
@@ -362,23 +333,22 @@ class MFAMiddleware(MiddlewareMixin):
             response.get("Location") if 300 <= response.status_code < 400 else None
         )
         # A client that asks for JSON gets it, whatever the view answered.
-        navigating = not _wants_json(request) and (
+        navigating = not flow.wants_json(_http(request)) and (
             location is not None or request.method == "POST"
         )
 
-        if pending.error is not None:
+        if isinstance(pending, CrossAuthException):
             if navigating:
-                result: HttpResponse = HttpResponseRedirect(
-                    _with_query(verify_url, urlencode({"error": pending.error.error}))
+                result = _see_other(
+                    _with_query(verify_url, urlencode({"error": pending.error}))
                 )
-                result.status_code = 303
             else:
                 result = JsonResponse(
                     {
-                        "error": pending.error.error,
-                        "error_description": pending.error.error_description,
+                        "error": pending.error,
+                        "error_description": pending.error_description,
                     },
-                    status=pending.error.status_code,
+                    status=pending.status_code,
                 )
             add_never_cache_headers(result)
             return result
@@ -391,8 +361,7 @@ class MFAMiddleware(MiddlewareMixin):
                 or request.GET.get(REDIRECT_FIELD_NAME),
             )
             query = {} if next_url is None else {"next": next_url}
-            result = HttpResponseRedirect(_with_query(verify_url, urlencode(query)))
-            result.status_code = 303
+            result = _see_other(_with_query(verify_url, urlencode(query)))
         else:
             result = JsonResponse(
                 {
@@ -404,7 +373,6 @@ class MFAMiddleware(MiddlewareMixin):
                 },
                 status=401,
             )
-        assert pending.challenge is not None
         result.set_cookie(
             pending.cookie_name,
             pending.challenge,
@@ -477,23 +445,13 @@ class DjangoMFASessions:
             logout(self.request)
 
 
-class _FormRequestAdapter(DjangoHTTPRequestAdapter):
-    """A browser request whose form core reads as a plain dict."""
-
-    @property
-    def post_data(self) -> dict[str, str]:
-        return self.request.POST.dict()
-
-
 def _http(request: HttpRequest) -> HTTPRequest:
     return HTTPRequest(_FormRequestAdapter(request))
 
 
 def _current(request: HttpRequest) -> tuple[Context, MFASession]:
     context = _mfa_context(request)
-    current = DjangoMFASessions(request).current(_http(request), context)
-    if current is None:
-        raise CrossAuthException("unauthorized", "Not logged in", status_code=401)
+    current = flow.require_session(_http(request), context, DjangoMFASessions(request))
     return context, current
 
 
@@ -670,8 +628,9 @@ def reauthentication_required(
     "Recently" is ``CROSS_AUTH["MFA"]["reauthentication_max_age"]`` (five
     minutes by default) since the sign-in or the last ``reauthenticate``:
     the same rule that enrolling, regenerating codes and removing factors
-    enforce. A device login's sign-in does not count. ``url`` is your confirm-identity page; it gets the current path
-    as ``next``. Users who are not signed in go to the login page.
+    enforce. A device login's sign-in does not count. ``url`` is your
+    confirm-identity page; it gets the current path as ``next``. Users who
+    are not signed in go to the login page.
     """
 
     def check(request: HttpRequest) -> HttpResponse | None:
@@ -680,12 +639,7 @@ def reauthentication_required(
         except CrossAuthException:
             return redirect_to_login(request.get_full_path())
         mfa = flow.require_mfa(context)
-        max_age = timedelta(seconds=mfa.config["reauthentication_max_age"])
-        authenticated = flow.authenticated_at(context, current)
-        if (
-            authenticated is not None
-            and datetime.now(tz=timezone.utc) - authenticated <= max_age
-        ):
+        if mfa.recently_authenticated(flow.authenticated_at(context, current)):
             return None
         return redirect_to_login(request.get_full_path(), url, redirect_field_name)
 
@@ -831,7 +785,7 @@ def _confirm_setup(
         enrollment_id=enrollment_id,
         code=code if isinstance(code, str) else "",
     )
-    if _wants_json(request):
+    if flow.wants_json(_http(request)):
         return _to_json(flow.json_response(confirmation.to_json(), status_code=201))
     return _verify_page(request, error=None, recovery_codes=confirmation.recovery_codes)
 
@@ -869,12 +823,12 @@ def _ensure_unrevoked(request: HttpRequest, mfa: MFA, challenge: Challenge) -> N
     if mfa.revoked(challenge):
         request.session.flush()
         request.user = AnonymousUser()
-        raise flow._invalid_challenge()
+        raise invalid_challenge()
 
 
 def _restore(request: HttpRequest, finished: flow.Finished) -> AbstractBaseUser:
     """Log in again the user a guarded login held back."""
-    assert finished.challenge is not None and finished.user is not None
+    assert finished.user is not None
     data = finished.challenge.data
     backend_path = data.get("backend")
     stored_hash = data.get("hash")
@@ -892,7 +846,7 @@ def _restore(request: HttpRequest, finished: flow.Finished) -> AbstractBaseUser:
         or not constant_time_compare(stored_hash, native.get_session_auth_hash())
     ):
         # Their password changed meanwhile, or they may no longer sign in.
-        raise flow._invalid_challenge()
+        raise invalid_challenge()
     session = request.session
     user_key = native._meta.pk.value_to_string(native)
     signed_in_as = session.get(SESSION_KEY)
@@ -911,7 +865,6 @@ def _restore(request: HttpRequest, finished: flow.Finished) -> AbstractBaseUser:
     session[SESSION_KEY] = user_key
     session[BACKEND_SESSION_KEY] = backend_path
     session[HASH_SESSION_KEY] = native.get_session_auth_hash()
-    assert finished.mfa_method is not None
     session[MFA_METHOD_SESSION_KEY] = finished.mfa_method
     if isinstance(session, SessionStore):
         # A new sign-in: new public_id and created_at at the next save.
@@ -942,8 +895,7 @@ def _posted_next(request: HttpRequest, fields: Mapping[str, Any]) -> str | None:
 
 @_auth_view("POST")
 def _verify_post(request: HttpRequest) -> HttpResponse:
-    bridge = _LoginSignals(request)
-    context = _mfa_context(request, bridge)
+    context = _mfa_context(request)
     mfa = flow.require_mfa(context)
     http = _http(request)
     # The form or JSON body: both may carry next.
@@ -953,14 +905,14 @@ def _verify_post(request: HttpRequest) -> HttpResponse:
         fields = flow.read_fields(http)
         token = fields.get("challenge") or request.COOKIES.get(mfa.challenge_cookie)
         if not isinstance(token, str) or not token:
-            raise flow._invalid_challenge()
+            raise invalid_challenge()
         code = fields.get("code") or None
         recovery_code = fields.get("recovery_code") or None
         enrollment_id = fields.get("enrollment_id")
         if isinstance(enrollment_id, str) and enrollment_id:
             if not fields.get("challenge") and get_pending_mfa(request) is None:
                 # The cookie's sign-in was abandoned: a user signed in since.
-                raise flow._invalid_challenge()
+                raise invalid_challenge()
             return _confirm_setup(request, context, token, enrollment_id, code)
         finished = flow.finish_challenge(
             http,
@@ -969,18 +921,16 @@ def _verify_post(request: HttpRequest) -> HttpResponse:
             kinds=_VERIFY_VIEW_KINDS,
             code=code if isinstance(code, str) else None,
             recovery_code=recovery_code if isinstance(recovery_code, str) else None,
-            login=DjangoLogin(request, bridge, mfa=mfa),
+            login=DjangoLogin(request, mfa=mfa),
         )
-        assert finished.challenge is not None
         user: AbstractBaseUser | None = None
         if finished.challenge.kind == "framework":
             user = _restore(request, finished)
             next_url = _posted_next(request, fields) or _default_next_url()
-            if _wants_json(request):
+            if flow.wants_json(http):
                 response: HttpResponse = JsonResponse({"redirect_to": next_url})
             else:
-                response = HttpResponseRedirect(next_url)
-                response.status_code = 303
+                response = _see_other(next_url)
             response.delete_cookie(mfa.challenge_cookie, path="/", samesite="Lax")
         else:
             if isinstance(finished.user, DjangoUser):
@@ -989,7 +939,7 @@ def _verify_post(request: HttpRequest) -> HttpResponse:
         if finished.challenge.kind in ("framework", "browser"):
             _ensure_unrevoked(request, mfa, finished.challenge)
     except CrossAuthException as error:
-        if _wants_json(request):
+        if flow.wants_json(http):
             return _to_json(flow.error_response(error))
         page = _custom_verify_url()
         if page is not None:
@@ -997,9 +947,7 @@ def _verify_post(request: HttpRequest) -> HttpResponse:
             next_url = _posted_next(request, fields)
             if next_url is not None:
                 query["next"] = next_url
-            back = HttpResponseRedirect(_with_query(page, urlencode(query)))
-            back.status_code = 303
-            return back
+            return _see_other(_with_query(page, urlencode(query)))
         return _verify_page(
             request,
             error=error.error,

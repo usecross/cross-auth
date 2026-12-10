@@ -13,8 +13,7 @@ from testcontainers.redis import RedisContainer
 
 from cross_auth.storage.redis import RedisStorage
 
-from .conftest import mock_token_and_userinfo, start_provider_auth
-from .test_link_flow import _store_link_code
+from .conftest import mock_token_and_userinfo, start_provider_auth, store_link_code
 
 
 @pytest.fixture(scope="module")
@@ -75,7 +74,7 @@ def test_only_one_concurrent_link_finalization_succeeds(redis_client, build_auth
             return super().pop(key)
 
     storage = RacingStorage(redis_client)
-    code = _store_link_code(storage, code="redis-link-race")
+    code = store_link_code(storage, code="redis-link-race")
     app = FastAPI()
     app.include_router(
         build_auth(

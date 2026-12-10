@@ -2,13 +2,14 @@ import string
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from typing import LiteralString, cast
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import bcrypt
 import pytest
+import time_machine
 from cross_web import HTTPRequest, TestingHTTPRequestAdapter
 
-from cross_auth import AccountsStorage, SessionStorage
+from cross_auth import AccountsStorage, SessionConfig, SessionStorage, User
 from cross_auth._password import (
     DEFAULT_PASSWORD_HASHER,
     _check_password,
@@ -17,7 +18,6 @@ from cross_auth._password import (
     hash_password,
 )
 from cross_auth._session import (
-    SessionConfig,
     clean_ip,
     clean_session_metadata,
     clean_user_agent,
@@ -29,7 +29,6 @@ from cross_auth._session import (
     make_session_cookie,
     request_metadata,
 )
-from cross_auth._storage import User
 from cross_auth._token_format import is_well_formed
 from cross_auth.exceptions import CrossAuthException
 
@@ -317,8 +316,7 @@ def test_get_session_expired(session_storage: SessionStorage):
     session_id, session = create_session("test-user", session_storage, max_age=1)
 
     future = datetime(2099, 1, 1, tzinfo=timezone.utc)
-    with patch("cross_auth._session.datetime") as mock_dt:
-        mock_dt.now.return_value = future
+    with time_machine.travel(future, tick=False):
         result = get_session(session_id, session_storage)
 
     assert result is None
@@ -444,8 +442,7 @@ def test_get_current_user_expired_session(
     request = _make_request({"session_id": session_id})
 
     future = datetime(2099, 1, 1, tzinfo=timezone.utc)
-    with patch("cross_auth._session.datetime") as mock_dt:
-        mock_dt.now.return_value = future
+    with time_machine.travel(future, tick=False):
         result = get_current_user(request, session_storage, accounts_storage)
 
     assert result is None

@@ -39,12 +39,21 @@ from cross_auth.django.storage import DjangoMFAStorage
 from cross_auth.django.test import login_with_mfa
 from cross_auth.django.views import mfa_secret_keys
 
-from . import clients
+from . import clients, support
 from . import settings as test_settings
 from .clients import SPA_REDIRECT
 from .fake_google import Account, FakeGoogle
-from .support import connect, csrf_post, sign_in, whoami
-from .test_oauth_server import Pkce, authorization_codes, authorize, exchange, row_of
+from .support import (
+    Pkce,
+    authorization_codes,
+    authorize,
+    connect,
+    csrf_post,
+    exchange,
+    row_of,
+    sign_in,
+    whoami,
+)
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -101,9 +110,7 @@ def received() -> Iterator[list[tuple[str, dict[str, Any]]]]:
 
 
 def make_user(email: str = "person@example.com") -> AbstractBaseUser:
-    from .support import make_user as make
-
-    return make(email, password=PASSWORD)
+    return support.make_user(email, password=PASSWORD)
 
 
 def add_totp(user: AbstractBaseUser, *, codes: list[str] | None = None) -> None:
@@ -1170,8 +1177,6 @@ def test_a_new_login_drops_the_last_sessions_second_factor(client: Client) -> No
 def test_verify_works_with_atomic_requests(
     client: Client, google: FakeGoogle, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from django.db import connections
-
     user = make_user("person@gmail.com")
     connect(user)
     add_totp(user)

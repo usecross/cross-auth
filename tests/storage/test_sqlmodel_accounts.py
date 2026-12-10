@@ -8,9 +8,8 @@ from sqlalchemy import inspect
 from sqlalchemy.orm import object_session
 from sqlmodel import Field, Session
 
+from cross_auth import PasswordStorage, User as UserProtocol
 from cross_auth._password import DEFAULT_PASSWORD_HASHER, authenticate
-from cross_auth._storage import PasswordStorage
-from cross_auth._storage import User as UserProtocol
 from cross_auth.exceptions import CrossAuthException
 from cross_auth.storage.sqlmodel import (
     SQLModelAccountsStorage,

@@ -118,8 +118,6 @@ class OAuth2Provider:
         ),
     ):
         """
-        Initialize the OAuth2 provider.
-
         Args:
             client_id: OAuth2 client ID.
             client_secret: OAuth2 client secret. None for providers that generate
@@ -205,9 +203,9 @@ class OAuth2Provider:
     ) -> dict[str, str]:
         """Build the query-string params sent to the provider's authorization endpoint.
 
-        Override for providers that need different params (e.g., Apple uses
-        response_mode=form_post and space-separated scopes). The incoming
-        `request` is forwarded so overrides can branch on its query params.
+        Override for providers that need different params (e.g., Apple adds
+        response_mode=form_post). The incoming `request` is forwarded so
+        overrides can branch on its query params.
         """
         params: dict[str, str] = {
             "client_id": self.client_id,
@@ -368,11 +366,6 @@ class OAuth2Provider:
     ) -> TokenResponse:
         """Exchange authorization code for tokens.
 
-        Args:
-            code: The authorization code to exchange
-            redirect_uri: The redirect URI used in the authorization request
-            code_verifier: Optional PKCE code verifier
-
         Raises:
             OAuth2Exception: If the token exchange fails
 
@@ -419,7 +412,11 @@ class OAuth2Provider:
 
                 provider_error = token_response.error
                 response.raise_for_status()
-                logger.error("Token exchange failed: %s", token_response.error)
+                logger.error(
+                    "Token exchange failed: %s",
+                    token_response.error,
+                    extra={"oauth_provider": self.id},
+                )
 
                 raise OAuth2Exception(
                     error="server_error",
@@ -569,7 +566,9 @@ class OAuth2Provider:
         email = user_info.get("email")
 
         if not email:
-            logger.error("No email found in user info")
+            logger.error(
+                "No email found in user info", extra={"oauth_provider": self.id}
+            )
             raise OAuth2Exception(
                 error="server_error",
                 error_description="No email found in user info",
@@ -578,7 +577,10 @@ class OAuth2Provider:
         provider_user_id = user_info.get("id")
 
         if not provider_user_id:
-            logger.error("No provider user ID found in user info")
+            logger.error(
+                "No provider user ID found in user info",
+                extra={"oauth_provider": self.id},
+            )
             raise OAuth2Exception(
                 error="server_error",
                 error_description="No provider user ID found in user info",

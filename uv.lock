@@ -515,6 +515,7 @@ dependencies = [
     { name = "httpx" },
     { name = "pydantic", extra = ["email"] },
     { name = "pyjwt", extra = ["crypto"] },
+    { name = "typing-extensions" },
 ]
 
 [package.optional-dependencies]
@@ -568,6 +569,7 @@ requires-dist = [
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.10.1" },
     { name = "redis", marker = "extra == 'redis'", specifier = ">=5.0" },
     { name = "sqlmodel", marker = "extra == 'sqlmodel'", specifier = ">=0.0.28" },
+    { name = "typing-extensions", specifier = ">=4.6.0" },
 ]
 provides-extras = ["redis", "sqlmodel", "django"]
 

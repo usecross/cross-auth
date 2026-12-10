@@ -25,9 +25,9 @@ from fastapi import Depends, FastAPI
 from fastapi import Response as FastAPIResponse
 from fastapi.testclient import TestClient
 
+from cross_auth import TokenIssueRequest
 from cross_auth._auth_flow import AuthRequest
 from cross_auth._session import hash_session_token
-from cross_auth._tokens import TokenIssueRequest
 from cross_auth.exceptions import CrossAuthException
 from cross_auth.fastapi import CrossAuth, SessionCookieMiddleware
 from cross_auth.hooks import AfterLoginEvent, BeforeLoginEvent
@@ -49,7 +49,7 @@ _CODE_VERIFIER = "test"
 
 def _trace_hooks(auth: CrossAuth) -> list[str]:
     trace: list[str] = []
-    hooks = auth._context.hooks
+    hooks = auth.router.context.hooks
     for name in get_args(HookEventName):
         hooks.register_before(
             name, lambda event, name=name: trace.append(f"before:{name}")

@@ -44,7 +44,12 @@ from cross_auth.storage.sqlmodel import (
     SQLModelMFAStorage,
     SQLModelRecoveryCode,
 )
-from tests.conftest import TEST_PASSWORD, MemoryAccountsStorage, MemorySessionStorage
+from tests.conftest import (
+    TEST_PASSWORD,
+    MemoryAccountsStorage,
+    MemorySessionStorage,
+    PasswordAccountsStorage,
+)
 from tests.conftest import User as MemoryUser
 
 from ..conftest import legacy_password_grant
@@ -224,19 +229,6 @@ def app_for(auth: CrossAuth) -> TestClient:
         return {"ok": True}
 
     return TestClient(app, base_url="https://testserver", follow_redirects=False)
-
-
-class PasswordAccountsStorage(MemoryAccountsStorage):
-    """The memory accounts storage, able to store new passwords."""
-
-    def set_password(
-        self, user_id: Any, password: str, *, password_hasher: PasswordHasher
-    ) -> MemoryUser | None:
-        user = self.find_user_by_id(user_id)
-        if user is None:
-            return None
-        user.hashed_password = password_hasher.hash(password)
-        return user
 
 
 def newest(session_storage: MemorySessionStorage) -> Any:

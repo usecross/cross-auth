@@ -8,15 +8,11 @@ from elsewhere: those requests carry no cookie and no CSRF token.
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import json
-import secrets
 from collections.abc import Iterator
-from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 import time_machine
@@ -27,20 +23,31 @@ from django.db import connections, transaction
 from django.http import HttpResponse, HttpResponseBase
 from django.test import Client, RequestFactory, override_settings
 
-from cross_auth._authorization_code import AUTH_CODE_KEY
 from cross_auth.django.models import ExpiringValue, Session, SocialAccount
 from cross_auth.django.tokens import authenticate_bearer
 
 from . import clients
 from .clients import NATIVE_REDIRECT, SPA_REDIRECT
 from .fake_google import Account, FakeGoogle
-from .support import connect, make_user, sign_in, whoami
+from .support import (
+    IP,
+    USER_AGENT,
+    Pkce,
+    app,
+    authorization_codes,
+    authorize,
+    connect,
+    exchange,
+    make_user,
+    post_token,
+    row_of,
+    sign_in,
+    whoami,
+)
 from .testapp import signals
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
-USER_AGENT = "ExampleApp/3.2 (iPhone; iOS 19.1)"
-IP = "203.0.113.7"
 T0 = datetime(2026, 11, 19, 12, 0, tzinfo=timezone.utc)
 DAY = 24 * 60 * 60
 
@@ -82,45 +89,8 @@ def refuse(**kwargs: Any) -> None:
     raise PermissionDenied("Not allowed.")
 
 
-@dataclass
-class Pkce:
-    verifier: str = field(default_factory=lambda: secrets.token_urlsafe(48))
-
-    @property
-    def challenge(self) -> str:
-        digest = hashlib.sha256(self.verifier.encode()).digest()
-        return base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
-
-
 def browser() -> Client:
     return Client(enforce_csrf_checks=True)
-
-
-def app() -> Client:
-    """The client's own code: no cookies of the browser's, no CSRF token."""
-    return Client(
-        enforce_csrf_checks=True,
-        headers={"User-Agent": USER_AGENT},
-        REMOTE_ADDR=IP,
-    )
-
-
-def authorize(
-    client: Client, pkce: Pkce | None = None, /, **overrides: str | None
-) -> Any:
-    params: dict[str, str | None] = {
-        "client_id": "spa",
-        "redirect_uri": SPA_REDIRECT,
-        "response_type": "code",
-        "state": "client-state",
-        "code_challenge": (pkce or Pkce()).challenge,
-        "code_challenge_method": "S256",
-        **overrides,
-    }
-    return client.get(
-        "/auth/google/authorize",
-        {key: value for key, value in params.items() if value is not None},
-    )
 
 
 def redirected(response: HttpResponseBase, to: str = SPA_REDIRECT) -> dict[str, str]:
@@ -144,28 +114,6 @@ def code_for(
     authorization = google.authorize(authorize(client, pkce, **overrides))
     response = google.callback(client, authorization, account)
     return redirected(response, overrides.get("redirect_uri") or SPA_REDIRECT)["code"]
-
-
-def post_token(form: dict[str, str]) -> Any:
-    """Post a form to the token view as an OAuth client does: URL-encoded."""
-    return app().post(
-        "/auth/token",
-        urlencode(form),
-        content_type="application/x-www-form-urlencoded",
-    )
-
-
-def exchange(code: str, pkce: Pkce, /, **overrides: str) -> Any:
-    return post_token(
-        {
-            "grant_type": "authorization_code",
-            "code": code,
-            "client_id": "spa",
-            "redirect_uri": SPA_REDIRECT,
-            "code_verifier": pkce.verifier,
-            **overrides,
-        }
-    )
 
 
 def token_for(google: FakeGoogle, account: Account | None = None) -> str:
@@ -198,16 +146,6 @@ def logout(token: str | None, body: object = None, **extra: Any) -> Any:
         headers=headers,
         **extra,
     )
-
-
-def authorization_codes() -> int:
-    """How many codes are waiting for a client to exchange them."""
-    prefix = AUTH_CODE_KEY.format(code="")
-    return ExpiringValue.objects.filter(key__startswith=prefix).count()
-
-
-def row_of(token: str) -> Session:
-    return Session.objects.get(token_hash=hashlib.sha256(token.encode()).hexdigest())
 
 
 def page_of(response: HttpResponseBase) -> str:

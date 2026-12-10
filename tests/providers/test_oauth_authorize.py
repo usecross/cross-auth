@@ -1,10 +1,8 @@
 import pytest
 from cross_web import HTTPRequest, TestingHTTPRequestAdapter
 
-from cross_auth import OAuthClient, OAuthServer
+from cross_auth import Context, OAuthClient, OAuthServer, SecondaryStorage
 from cross_auth._auth_flow import AuthRequest, start_token_flow
-from cross_auth._context import Context
-from cross_auth._storage import SecondaryStorage
 from cross_auth.social_providers.oauth import OAuth2Provider
 
 _ALLOWED_CLIENTS = {

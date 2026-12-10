@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cross_web import (
     AsyncHTTPRequest,
@@ -10,6 +10,9 @@ from cross_web import (
     SyncHTTPRequestAdapter,
 )
 from cross_web.request._base import HTTPMethod, PathParams, QueryParams
+
+if TYPE_CHECKING:
+    from fastapi import Request as FastAPIRequest
 
 
 def get_header(headers: Mapping[str, str], name: str) -> str | None:
@@ -84,9 +87,13 @@ class HTTPRequestAdapter(SyncHTTPRequestAdapter):
 
 
 def make_http_request(
-    request: AsyncHTTPRequest,
+    request: FastAPIRequest,
     *,
     body: str | bytes = b"",
     form_data: FormData | None = None,
 ) -> HTTPRequest:
-    return HTTPRequest(HTTPRequestAdapter(request, body=body, form_data=form_data))
+    return HTTPRequest(
+        HTTPRequestAdapter(
+            AsyncHTTPRequest.from_fastapi(request), body=body, form_data=form_data
+        )
+    )

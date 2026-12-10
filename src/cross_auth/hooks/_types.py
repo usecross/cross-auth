@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Literal, TypeAlias, get_args
 
 HookEventName: TypeAlias = Literal[
@@ -41,6 +40,3 @@ _RETURNABLE_BEFORE_EVENT_NAMES: frozenset[str] = frozenset(
         "oauth.finalize_link",
     }
 )
-
-_BeforeRuntimeHandler: TypeAlias = Callable[[object], object | None]
-_AfterRuntimeHandler: TypeAlias = Callable[[object], None]

@@ -11,6 +11,7 @@ from .conf import get_settings
 
 SESSION_ENGINE = "cross_auth.django.sessions"
 SESSION_MIDDLEWARE = "cross_auth.django.sessions.SessionMiddleware"
+MFA_MIDDLEWARE = "cross_auth.django.mfa.MFAMiddleware"
 _AUTHENTICATION_MIDDLEWARE = "django.contrib.auth.middleware.AuthenticationMiddleware"
 _SESSION_ENGINES = {
     "django.contrib.sessions.backends.db",
@@ -92,9 +93,6 @@ def check_login_setup(**kwargs: Any) -> list[checks.CheckMessage]:
             )
         )
     return messages
-
-
-MFA_MIDDLEWARE = "cross_auth.django.mfa.MFAMiddleware"
 
 
 def check_mfa_setup(**kwargs: Any) -> list[checks.CheckMessage]:

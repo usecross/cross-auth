@@ -15,20 +15,22 @@ from cross_auth import SessionRecord
 
 ### Fields
 
-| Field            | Type                                 | Description                             |
-| ---------------- | ------------------------------------ | --------------------------------------- |
-| `id`             | `Any`                                | Stable database ID for the session.     |
-| `user_id`        | `Any`                                | The ID of the authenticated user.       |
-| `created_at`     | `AwareDatetime`                      | When the session was created (UTC).     |
-| `updated_at`     | `AwareDatetime`                      | When the session was last refreshed.    |
-| `expires_at`     | `AwareDatetime`                      | When the session expires (UTC).         |
-| `last_active_at` | `AwareDatetime \| None`              | Last activity timestamp.                |
-| `revoked_at`     | `AwareDatetime \| None`              | When the session was revoked.           |
-| `client_id`      | `str \| None`                        | OAuth client ID for bearer tokens.      |
-| `client_name`    | `str \| None`                        | Display name for the client.            |
-| `user_agent`     | `str \| None`                        | User agent associated with the session. |
-| `ip`             | `str \| None`                        | IP address associated with the session. |
-| `status`         | `"active" \| "expired" \| "revoked"` | Derived status.                         |
+| Field            | Type                                 | Description                                                                   |
+| ---------------- | ------------------------------------ | ----------------------------------------------------------------------------- |
+| `id`             | `Any`                                | Stable database ID for the session.                                           |
+| `user_id`        | `Any`                                | The ID of the authenticated user.                                             |
+| `created_at`     | `AwareDatetime`                      | When the session was created (UTC).                                           |
+| `updated_at`     | `AwareDatetime`                      | When the session was last refreshed.                                          |
+| `expires_at`     | `AwareDatetime`                      | When the session expires (UTC).                                               |
+| `last_active_at` | `AwareDatetime \| None`              | Last activity timestamp.                                                      |
+| `revoked_at`     | `AwareDatetime \| None`              | When the session was revoked.                                                 |
+| `client_id`      | `str \| None`                        | OAuth client ID for bearer tokens.                                            |
+| `client_name`    | `str \| None`                        | Display name for the client.                                                  |
+| `user_agent`     | `str \| None`                        | User agent associated with the session.                                       |
+| `ip`             | `str \| None`                        | IP address associated with the session.                                       |
+| `login_method`   | `str \| None`                        | How the user signed in: `"password"`, a provider's id, or your own value.     |
+| `mfa_method`     | `str \| None`                        | The second factor the sign-in passed: `"totp"`, `"recovery_code"`, or `None`. |
+| `status`         | `"active" \| "expired" \| "revoked"` | Derived status.                                                               |
 
 ## SessionListResult
 
@@ -63,6 +65,7 @@ from cross_auth import SessionConfig
 | `activity_interval` | `int \| None`          | `300`   | How old `last_active_at` gets, in seconds (`0` to a year), before a request that uses the session updates it; `0` updates it on every request, `None` only at sign-in and on a sliding refresh. See [Last Activity](/docs/session-authentication#last-activity). |
 | `token_hasher`      | `Callable[[str], str]` | SHA-256 | Hash function for persisted tokens.                                                                                                                                                                                                                              |
 | `token_prefix`      | `str \| None`          | `None`  | Prefix for new session tokens, which then carry a checksum; see [Token Prefix](/docs/session-authentication#token-prefix).                                                                                                                                       |
+| `store_ip`          | `bool`                 | `True`  | Store the client's IP address with sessions. With `False` no session stores an IP, even one passed in `metadata` or set by a `login` hook.                                                                                                                       |
 | `cookies`           | `SessionCookieConfig`  | —       | Session cookie attributes (see below).                                                                                                                                                                                                                           |
 
 ### Example

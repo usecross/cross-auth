@@ -3,23 +3,27 @@ import logging
 import math
 import re
 import secrets
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import httpx
 import jwt
 from cross_web import HTTPRequest
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 from jwt.algorithms import RSAAlgorithm
 
 from cross_auth._context import Context
 from cross_auth.models.oauth_token_response import TokenResponse
 
-from .oauth import OAuth2Exception, OAuth2Provider, UserInfo
+from .oauth import (
+    DEFAULT_TOKEN_EXCHANGE_TIMEOUT,
+    OAuth2Exception,
+    OAuth2Provider,
+    UserInfo,
+)
 
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
-
     from cross_auth._authorization import AuthRequest, LinkCodeData
     from cross_auth._storage import SecondaryStorage
 
@@ -40,7 +44,7 @@ class OIDCProvider(OAuth2Provider):
     """
 
     jwks_uri: str
-    issuer: ClassVar[str | list[str]]
+    issuer: str | list[str]
     jwks_cache_key: str
 
     user_info_endpoint: str | None = None
@@ -50,15 +54,31 @@ class OIDCProvider(OAuth2Provider):
     _JWKS_TTL_CEILING: ClassVar[int] = 86400  # 24 hours
     _JWKS_TTL_FALLBACK: ClassVar[int] = 3600  # 1 hour when no Cache-Control
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        if self.extra_authorization_params:
+    def __init__(
+        self,
+        client_id: str,
+        client_secret: str | None = None,
+        trust_email: bool = False,
+        *,
+        extra_authorization_params: dict[str, str] | None = None,
+        token_exchange_timeout: float | httpx.Timeout | None = (
+            DEFAULT_TOKEN_EXCHANGE_TIMEOUT
+        ),
+    ) -> None:
+        if extra_authorization_params:
             # Browser nonces belong to individual attempts, never configuration.
-            self.extra_authorization_params = {
+            extra_authorization_params = {
                 key: value
-                for key, value in self.extra_authorization_params.items()
+                for key, value in extra_authorization_params.items()
                 if key != "nonce"
             }
+        super().__init__(
+            client_id,
+            client_secret,
+            trust_email,
+            extra_authorization_params=extra_authorization_params,
+            token_exchange_timeout=token_exchange_timeout,
+        )
 
     def get_authorization_data(self) -> dict[str, str]:
         return {"nonce": secrets.token_urlsafe(32)}
@@ -167,16 +187,20 @@ class OIDCProvider(OAuth2Provider):
             secondary_storage.set(cooldown_key, "1", ttl=self._JWKS_REFETCH_COOLDOWN)
 
     @staticmethod
-    def _find_key_by_kid(keys: dict[str, Any], kid: str) -> "RSAPublicKey | None":
+    def _find_key_by_kid(keys: dict[str, Any], kid: str) -> RSAPublicKey | None:
         """Find a public key by key ID in a JWKS dict."""
         for key in keys.get("keys", []):
             if key.get("kid") == kid:
-                return cast("RSAPublicKey", RSAAlgorithm.from_jwk(key))
+                # A JWK with private parameters parses as a private key, which
+                # cannot verify a signature.
+                public_key = RSAAlgorithm.from_jwk(key)
+                if isinstance(public_key, RSAPublicKey):
+                    return public_key
         return None
 
     def _get_public_key(
         self, kid: str, secondary_storage: "SecondaryStorage"
-    ) -> "RSAPublicKey":
+    ) -> RSAPublicKey:
         """Get a specific public key by key ID from provider's JWKS."""
         keys = self._fetch_jwks(secondary_storage)
         if found := self._find_key_by_kid(keys, kid):
@@ -330,15 +354,11 @@ class OIDCProvider(OAuth2Provider):
             )
 
         claims = self.validate_id_token(id_token, context.secondary_storage)
-        nonce = provider_data.get("nonce") if provider_data is not None else None
-        if provider_data is not None and (
-            not isinstance(nonce, str)
-            or not nonce
-            or not isinstance(claims.get("nonce"), str)
-            or claims["nonce"] != nonce
-        ):
-            raise OAuth2Exception(
-                error="invalid_token",
-                error_description="id_token nonce mismatch",
-            )
+        if provider_data is not None:
+            nonce = provider_data.get("nonce")
+            if not isinstance(nonce, str) or not nonce or claims.get("nonce") != nonce:
+                raise OAuth2Exception(
+                    error="invalid_token",
+                    error_description="id_token nonce mismatch",
+                )
         return self.extract_user_info_from_claims(claims, extra)

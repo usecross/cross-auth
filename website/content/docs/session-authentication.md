@@ -13,11 +13,11 @@ creates a session and sends an opaque session-token cookie to the browser.
 Subsequent requests include this cookie, allowing the server to identify the
 user.
 
-Cross-Auth provides a high-level `CrossAuth` class with `login()` and `logout()`
-methods for framework integrations, as well as lower-level functions for custom
-session management.
+The FastAPI `CrossAuth` class creates, reads and revokes sessions: `login()` and
+`logout()` for browser cookies, and `issue_session_token()` for clients that
+send a bearer token.
 
-## Using the CrossAuth Class (Recommended)
+## Using the CrossAuth Class
 
 The FastAPI `CrossAuth` class bundles session creation, cookie management, and
 cleanup into simple methods:
@@ -693,52 +693,39 @@ working until they expire, because lookups accept any token, but
 `identify_token` does not recognize them; don't use it to reject tokens while
 those sessions are still live.
 
-## Lower-Level Session Functions
+### Session Tokens
 
-For custom frameworks or advanced use cases, Cross-Auth also exposes plain
-functions for session management.
+A session token is a cryptographically secure random value
+(`secrets.token_urlsafe(32)`, ~256 bits of entropy), or the
+[prefixed format](#token-prefix) when `token_prefix` is set, ~190 bits of
+entropy. Cross-Auth stores only a hash of the token in `SessionStorage`,
+together with the session metadata and expiry.
 
-### Authenticating Users
+Every sign-in creates a new session with a new token. `login()`,
+`issue_session_token()`, `/token` and browser sign-in never reuse a token from
+before the sign-in, which prevents session fixation.
 
-The `authenticate` function verifies an email/password combination against your
-user storage:
+### Session Metadata
 
-```python
-from cross_auth._password import authenticate
-
-user = authenticate(email, password, accounts_storage)
-
-if user is None:
-    # Invalid credentials
-    ...
-```
-
-It verifies with bcrypt by default; pass `password_hasher=` to verify with the
-[password hasher](#password-hashing) you give `CrossAuth`. It always runs one
-verification, even for an email with no account, so response times don't tell
-which emails have accounts, as long as stored hashes use the hasher's current
-scheme and cost. See [Password Hashing](#password-hashing) for when they don't.
-
-### Creating Sessions
-
-After authentication, create a session to persist the login:
+A session records the client it was created for: `client_id`, `client_name`,
+`user_agent` and `ip`. Cross-Auth's own logins, such as `/token` and browser
+logins, fill `user_agent` and `ip` from the request. `login()` and
+`issue_session_token()` take them as `metadata`:
 
 ```python
-from cross_auth._session import create_session
-
-session_token, session_record = create_session(str(user.id), session_storage)
+auth.login(
+    str(user.id),
+    response=response,
+    metadata={
+        "user_agent": request.headers.get("user-agent"),
+        "ip": request.client.host if request.client else None,
+    },
+)
 ```
 
-The session token is a cryptographically secure random value
-(`secrets.token_urlsafe(32)`, ~256 bits of entropy). Pass `token_prefix="myapp"`
-for the [prefixed format](#token-prefix) instead, ~190 bits of entropy.
-Cross-Auth stores only a hash of that token in `SessionStorage`, together with
-the session metadata and expiry.
-
-Cross-Auth's own logins, such as `/token` and browser logins, fill `user_agent`
-and `ip` from the request. The IP is the client address the framework reports
-(`request.client.host` in FastAPI), never a forwarding header: behind a proxy,
-run your server so it trusts your proxies' forwarded headers, such as
+The IP that Cross-Auth's own logins store is the client address the framework
+reports (`request.client.host` in FastAPI), never a forwarding header: behind a
+proxy, run your server so it trusts your proxies' forwarded headers, such as
 `uvicorn --proxy-headers --forwarded-allow-ips=<your proxies>`, or every session
 shows the proxy's address. To store no IP at all, set `store_ip` to `False`:
 
@@ -762,42 +749,6 @@ hook sets:
   list, is stored as `None`.
 - Values left empty are stored as `None`.
 
-#### Session Fixation Protection
-
-Always create a **new** session after authentication. Never reuse an existing
-session token from before login -- this prevents session fixation attacks.
-
-### Reading Sessions
-
-Retrieve a session by its token:
-
-```python
-from cross_auth._session import get_session
-
-session = get_session(session_token, session_storage)
-
-if session is None:
-    # Session not found or expired
-    ...
-
-print(session.user_id)
-print(session.created_at)
-print(session.status)
-```
-
-### Deleting Sessions
-
-Revoke a session to log the user out:
-
-```python
-from cross_auth._session import delete_session
-
-delete_session(session_token, session_storage)
-```
-
-This revokes the stored session record. It is a no-op if the session doesn't
-exist.
-
 ### Bearer Tokens
 
 For an application-owned token verifier, use `get_bearer_token(request)` to
@@ -814,7 +765,7 @@ returns `None` for a missing or empty bearer credential. It only extracts the
 token: your verifier must still validate it and check the user's eligibility.
 
 The built-in OAuth `/token` endpoint issues the same kind of opaque session
-token that `create_session()` returns. API clients send it with
+token that `login()` puts in the session cookie. API clients send it with
 `Authorization: Bearer ...`, and Cross-Auth resolves it through
 `SessionStorage`.
 
@@ -884,56 +835,6 @@ before Cross-Auth recorded it. Every `login` hook event carries it as
 `event.login_method`, and a `before` hook can replace it (see
 [`login`](/docs/hooks#login)).
 
-### Cookie Helpers
-
-Cross-Auth provides helpers to create properly configured session cookies:
-
-#### Setting the Session Cookie
-
-```python
-from cross_auth._session import make_session_cookie
-
-cookie = make_session_cookie(session_token)
-# cookie.name = "session_id"
-# cookie.secure = True
-# cookie.httponly = True
-# cookie.samesite = "lax"
-# cookie.path = "/"
-```
-
-#### Clearing the Session Cookie
-
-```python
-from cross_auth._session import make_clear_cookie
-
-cookie = make_clear_cookie()
-# cookie.value = ""
-# cookie.max_age = 0
-```
-
-#### Custom Configuration
-
-Pass a `SessionConfig` to override defaults:
-
-```python
-from cross_auth import SessionConfig
-from cross_auth._session import make_session_cookie
-
-config: SessionConfig = {
-    "max_age": 3600,  # 1 hour
-    "cookies": {
-        "name": "my_app_session",
-        "secure": True,
-        "httponly": True,
-        "samesite": "strict",
-        "path": "/",
-        "domain": ".example.com",
-    },
-}
-
-cookie = make_session_cookie(session_token, config)
-```
-
 ## Cookie Defaults
 
 | Setting            | Default        | Notes                                 |
@@ -946,6 +847,30 @@ cookie = make_session_cookie(session_token, config)
 | `cookies.samesite` | `"lax"`        | Limits some cross-site cookie sending |
 | `cookies.path`     | `"/"`          | Cookie is valid for all paths         |
 | `cookies.domain`   | `None`         | Scoped to the current domain          |
+
+Set any of them under `config["session"]`:
+
+```python
+auth = CrossAuth(
+    providers=[],
+    storage=secondary_storage,
+    accounts_storage=accounts_storage,
+    session_storage=session_storage,
+    config={
+        "session": {
+            "max_age": 3600,  # 1 hour
+            "cookies": {
+                "name": "my_app_session",
+                "samesite": "strict",
+                "domain": ".example.com",
+            },
+        }
+    },
+)
+```
+
+`login()` sets the cookie with these attributes, and `logout()` clears it with
+the same `name`, `path` and `domain`, so the browser matches the right cookie.
 
 `SameSite=Lax` is a partial mitigation, not general CSRF protection. Protect
 cookie-authenticated mutations and browser login endpoints at the HTTP boundary;

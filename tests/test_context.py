@@ -3,10 +3,9 @@ from datetime import datetime, timezone
 import pytest
 from cross_web import HTTPRequest, TestingHTTPRequestAdapter
 
-from cross_auth._context import Context
-from cross_auth._session import SessionConfig, create_session
+from cross_auth import Context, SessionConfig, TokenIssueRequest
+from cross_auth._session import create_session
 from cross_auth._token_format import generate_token, is_well_formed
-from cross_auth._tokens import TokenIssueRequest
 
 
 def test_create_session_rejects_without_session_storage(

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import cast
 
 import pytest
 
@@ -204,7 +203,7 @@ def test_disconnect_rejects_account_for_different_user(
 def test_disconnect_blocks_only_login_method(client: TestClient, accounts_storage):
     user = accounts_storage.find_user_by_id("test")
     assert user is not None
-    user.hashed_password = cast(str, None)
+    user.hashed_password = None
     _add_social_account(accounts_storage, is_login_method=True)
 
     resp = client.delete(
@@ -224,7 +223,7 @@ def test_disconnect_allows_alternative_social_login(
 ):
     user = accounts_storage.find_user_by_id("test")
     assert user is not None
-    user.hashed_password = cast(str, None)
+    user.hashed_password = None
     _add_social_account(accounts_storage, account_id="fake-account", provider="fake")
     _add_social_account(
         accounts_storage,
@@ -248,7 +247,7 @@ def test_disconnect_allows_non_login_account_without_password(
 ):
     user = accounts_storage.find_user_by_id("test")
     assert user is not None
-    user.hashed_password = cast(str, None)
+    user.hashed_password = None
     _add_social_account(accounts_storage, is_login_method=False)
 
     resp = client.delete(

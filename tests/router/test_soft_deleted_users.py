@@ -27,17 +27,16 @@ from cross_auth.exceptions import CrossAuthException
 from cross_auth.fastapi import CrossAuth
 from cross_auth.utils._pkce import calculate_s256_challenge
 
-from ..conftest import legacy_password_grant
-from ..fastapi.test_id_token_sign_in import VALID_TOKEN, StubOIDCProvider
+from ..conftest import VALID_TOKEN, StubOIDCProvider, legacy_password_grant
 from ..storage.conftest import make_sqlite_engine
 from ..storage.models import AccountsStore, SessionStore, SocialAccount, User
 from .conftest import (
+    AUTHZ_PARAMS,
     LEGACY_APP_OAUTH_SERVER,
     FakeProvider,
     mock_token_and_userinfo,
     start_provider_auth,
 )
-from .test_token_flow import _AUTHZ_PARAMS
 
 EMAIL = "gone@example.com"
 PASSWORD = "correct horse"  # noqa: S105
@@ -238,7 +237,7 @@ def test_an_oauth_client_gets_the_rules_error_at_its_redirect_uri(
         auth,
         provider_user_id="fake-user-1",
         path="/fake/authorize",
-        params=_AUTHZ_PARAMS,
+        params=AUTHZ_PARAMS,
     )
 
     assert response.status_code == 302
@@ -320,7 +319,7 @@ def test_a_deleted_users_sessions_count_as_none(auth, engine, sessions, user):
 @respx.mock
 def test_a_code_redeemed_after_the_deletion_gets_no_token(auth, engine, user):
     verifier = "v" * 64
-    params = {**_AUTHZ_PARAMS, "code_challenge": calculate_s256_challenge(verifier)}
+    params = {**AUTHZ_PARAMS, "code_challenge": calculate_s256_challenge(verifier)}
     signed_in = _browser_sign_in(
         auth, provider_user_id="fake-user-1", path="/fake/authorize", params=params
     )

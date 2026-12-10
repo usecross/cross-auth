@@ -1,4 +1,3 @@
-import json
 import warnings
 from typing import Annotated, Any, Literal
 
@@ -160,15 +159,11 @@ class Issuer:
         self,
         error: TokenErrorType,
         error_description: str | None = None,
-        error_uri: str | None = None,
     ) -> Response:
         body = TokenErrorResponse(error=error)
 
         if error_description:
             body.error_description = error_description
-
-        if error_uri:
-            body.error_uri = error_uri
 
         return Response(
             status_code=400,
@@ -177,27 +172,22 @@ class Issuer:
         )
 
     def _format_validation_error(self, e: ValidationError) -> Response:
-        errors = e.errors()
+        first_error = e.errors()[0]
+        kind = first_error["type"]
 
         error_type: TokenErrorType = "invalid_request"
 
-        if not errors:
-            return self._error_response(error_type, "Validation error")
-
-        first_error = errors[0]
-        field = first_error["loc"][-1] if first_error["loc"] else None
-
-        match {"field": field, "type": first_error["type"]}:
-            case {"type": "union_tag_not_found"}:
-                message = "grant_type is required"
-            case {"type": "union_tag_invalid"}:
-                value = first_error["input"]["grant_type"]
-                message = f"Grant type '{value}' is not supported"
-                error_type = "unsupported_grant_type"
-            case {"type": "missing", "field": field}:
-                message = f"{field} is required"
-            case _:
-                message = f"Validation error: {first_error['type']}"
+        if kind == "union_tag_not_found":
+            message = "grant_type is required"
+        elif kind == "union_tag_invalid":
+            value = first_error["input"]["grant_type"]
+            message = f"Grant type '{value}' is not supported"
+            error_type = "unsupported_grant_type"
+        elif kind == "missing":
+            field = first_error["loc"][-1] if first_error["loc"] else None
+            message = f"{field} is required"
+        else:
+            message = f"Validation error: {kind}"
 
         return self._error_response(error_type, message)
 
@@ -230,8 +220,7 @@ class Issuer:
 
         if isinstance(token_request, AuthorizationCodeGrantRequest):
             return self._authorization_code_grant(token_request, context, request)
-        elif isinstance(token_request, PasswordGrantRequest):
-            return self._password_grant(token_request, context, request)
+        return self._password_grant(token_request, context, request)
 
     def _authorization_code_grant(
         self,
@@ -397,16 +386,15 @@ class Issuer:
                     "username": request.username,
                 },
             )
+            assert started.challenge is not None
             return Response(
                 status_code=403,
-                body=json.dumps(
-                    {
-                        "error": "mfa_required",
-                        "error_description": required.error_description,
-                        "mfa_token": started.challenge,
-                        "methods": started.methods,
-                    }
-                ),
+                body=MFARequiredResponse(
+                    error="mfa_required",
+                    error_description=required.error_description,
+                    mfa_token=started.challenge,
+                    methods=started.methods,
+                ).model_dump_json(),
                 headers={
                     "Content-Type": "application/json",
                     "Cache-Control": "no-store",
