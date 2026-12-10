@@ -157,12 +157,16 @@ Returns the pending device authorization request `user_code` belongs to, as a
 code, one already approved or denied, and one whose client `get_client` no
 longer returns. Case and separators in `user_code` are ignored.
 
-### `approve_device_authorization(user_code, user_id=...)`
+### `approve_device_authorization(user_code, user_id=..., session_id=...)`
 
 Approves the request for `user_id` and returns `True`, or returns `False` and
 changes nothing in the cases `get_device_authorization` returns `None`. Of
-concurrent approvals and denials only one returns `True`. Raises
-`CrossAuthException` for a user `user_can_authenticate` refuses, or from a
+concurrent approvals and denials only one returns `True`. `session_id` is the
+session the user approves from: the approval ends with it, so the device's poll
+gets `access_denied` once that session is revoked or expired. Pass `None` only
+when Cross-Auth does not store that session. Raises `CrossAuthException` for a
+`session_id` that is not an active session of the user, for a user
+`user_can_authenticate` refuses, or from a
 [`device.approve`](/docs/hooks#deviceapprove) before hook, and the request stays
 pending. The session is created when the device next polls `/token`.
 

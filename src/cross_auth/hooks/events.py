@@ -444,12 +444,16 @@ class BeforeDeviceApproveEvent:
     """A signed-in user about to approve a device authorization request.
 
     A hook may refuse the approval by raising; the request then stays pending.
-    ``request`` is the approving browser's request, or ``None`` when the
-    application calls ``CrossAuth.approve_device_authorization``.
+    ``session_record`` is the session the user approves from, or ``None`` when
+    Cross Auth does not store it: a hook can refuse, for example, a session
+    whose ``login_method`` is ``"device"``. ``request`` is the approving
+    browser's request, or ``None`` when the application calls
+    ``CrossAuth.approve_device_authorization``.
     """
 
     user_id: str
     device_authorization: DeviceAuthorization
+    session_record: SessionRecord | None
     request: HTTPRequest | None
 
 
@@ -458,11 +462,13 @@ class AfterDeviceApproveEvent:
     """A device authorization request the user approved.
 
     The device gets its token at its next poll, if it polls before the request
-    expires.
+    expires and while ``session_record``, the session that approved it, is
+    still active.
     """
 
     user_id: str
     device_authorization: DeviceAuthorization
+    session_record: SessionRecord | None
     request: HTTPRequest | None
 
 

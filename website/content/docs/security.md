@@ -237,6 +237,11 @@ make the user confirm, and show what asked: the user code, to compare with the
 one on their device, the client's name, when and from which address and user
 agent. Never approve when the page loads.
 
+An approval lasts only while the session that gave it is active. Revoking a
+user's sessions with `auth.revoke_all_sessions(user_id=...)` also ends an
+approval no device has collected yet, so someone who approved their own device
+from a stolen session cannot collect a new session afterwards.
+
 The user code has about 34 bits and is stored only as its SHA-256 hash, which
 keeps it out of the storage in plaintext but would not stop someone who reads
 the storage from finding a pending code. The device code, which is what gets a

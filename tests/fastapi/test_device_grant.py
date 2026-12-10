@@ -561,7 +561,9 @@ def test_the_application_can_approve_from_its_own_page(
 ) -> None:
     codes = start(device)
 
-    assert auth.approve_device_authorization(codes["user_code"], user_id="test")
+    assert auth.approve_device_authorization(
+        codes["user_code"], user_id="test", session_id=None
+    )
     wait(clock)
     response = poll(device, codes["device_code"])
 
@@ -581,7 +583,9 @@ def test_a_prefixed_session_token_is_identifiable(
     )
     device = TestClient(make_app(auth))
     codes = start(device)
-    auth.approve_device_authorization(codes["user_code"], user_id="test")
+    auth.approve_device_authorization(
+        codes["user_code"], user_id="test", session_id=None
+    )
     wait(clock)
 
     token = poll(device, codes["device_code"]).json()["access_token"]
@@ -610,7 +614,9 @@ def test_a_token_issuer_mints_the_device_token(
     device = TestClient(make_app(auth))
     codes = start(device, scope="deploy")
     assert device.post("/device/approve", json={}).status_code == 404
-    auth.approve_device_authorization(codes["user_code"], user_id="test")
+    auth.approve_device_authorization(
+        codes["user_code"], user_id="test", session_id=None
+    )
     wait(clock)
 
     response = poll(device, codes["device_code"])
@@ -664,6 +670,74 @@ def test_a_denied_request_ends_with_access_denied(
     assert secondary_storage.device_entries() == {}
 
 
+def test_revoking_the_approving_session_ends_an_uncollected_approval(
+    auth: CrossAuth, device: TestClient, browser: TestClient, session_storage, clock
+) -> None:
+    codes = start(device)
+    assert approve(browser, sign_in(session_storage), codes["user_code"]).is_success
+
+    auth.revoke_all_sessions(user_id="test")
+    response = poll(device, codes["device_code"])
+
+    assert response.status_code == 400
+    assert response.json() == {
+        "error": "access_denied",
+        "error_description": "The session that approved the request has ended",
+    }
+    assert device_sessions(session_storage) == []
+    wait(clock)
+    assert error_of(poll(device, codes["device_code"])) == "expired_token"
+
+
+def test_revoking_other_sessions_keeps_the_approval_of_the_one_kept(
+    auth: CrossAuth, device: TestClient, session_storage
+) -> None:
+    codes = start(device)
+    _, approving = create_session("test", session_storage)
+    assert auth.approve_device_authorization(
+        codes["user_code"], user_id="test", session_id=approving.id
+    )
+
+    auth.revoke_other_sessions(user_id="test", keep_session_id=approving.id)
+
+    assert poll(device, codes["device_code"]).status_code == 200
+
+
+def test_an_approval_given_with_a_session_id_ends_with_that_session(
+    auth: CrossAuth, device: TestClient, session_storage
+) -> None:
+    codes = start(device)
+    _, approving = create_session("test", session_storage)
+    assert auth.approve_device_authorization(
+        codes["user_code"], user_id="test", session_id=approving.id
+    )
+
+    assert auth.revoke_session(approving.id, user_id="test")
+
+    assert error_of(poll(device, codes["device_code"])) == "access_denied"
+    assert device_sessions(session_storage) == []
+
+
+@pytest.mark.parametrize("owner", ["other", "revoked"])
+def test_the_method_refuses_a_session_that_is_not_an_active_one_of_the_user(
+    auth: CrossAuth, device: TestClient, session_storage, owner: str
+) -> None:
+    codes = start(device)
+    _, session = create_session(
+        "other" if owner == "other" else "test", session_storage
+    )
+    if owner == "revoked":
+        assert auth.revoke_session(session.id, user_id="test")
+
+    with pytest.raises(CrossAuthException) as refused:
+        auth.approve_device_authorization(
+            codes["user_code"], user_id="test", session_id=session.id
+        )
+
+    assert (refused.value.error, refused.value.status_code) == ("unauthorized", 401)
+    assert auth.get_device_authorization(codes["user_code"]) is not None
+
+
 def test_an_expired_request_ends_with_expired_token(
     device: TestClient, session_storage, clock
 ) -> None:
@@ -677,7 +751,9 @@ def test_an_approval_the_device_polls_for_too_late_expires(
     auth: CrossAuth, device: TestClient, session_storage, clock
 ) -> None:
     codes = start(device)
-    auth.approve_device_authorization(codes["user_code"], user_id="test")
+    auth.approve_device_authorization(
+        codes["user_code"], user_id="test", session_id=None
+    )
     clock.shift(timedelta(seconds=901))
 
     assert error_of(poll(device, codes["device_code"])) == "expired_token"
@@ -694,7 +770,9 @@ def test_a_device_code_works_only_for_its_client(
     auth: CrossAuth, device: TestClient, session_storage, clock
 ) -> None:
     codes = start(device)
-    auth.approve_device_authorization(codes["user_code"], user_id="test")
+    auth.approve_device_authorization(
+        codes["user_code"], user_id="test", session_id=None
+    )
 
     response = poll(device, codes["device_code"], client_id="other-cli")
 
@@ -735,7 +813,9 @@ def test_a_client_removed_since_the_request_gets_nothing(
     del registered["cli"]
 
     assert auth.get_device_authorization(codes["user_code"]) is None
-    assert not auth.approve_device_authorization(codes["user_code"], user_id="test")
+    assert not auth.approve_device_authorization(
+        codes["user_code"], user_id="test", session_id=None
+    )
     assert error_of(poll(device, codes["device_code"])) == "invalid_client"
 
 
@@ -773,7 +853,9 @@ def test_slow_down_does_not_consume_the_approval(
 ) -> None:
     codes = start(device)
     assert error_of(poll(device, codes["device_code"])) == "authorization_pending"
-    auth.approve_device_authorization(codes["user_code"], user_id="test")
+    auth.approve_device_authorization(
+        codes["user_code"], user_id="test", session_id=None
+    )
 
     assert error_of(poll(device, codes["device_code"])) == "slow_down"
     assert device_sessions(session_storage) == []
@@ -795,10 +877,14 @@ def test_two_approvals_cannot_both_win(
     def race(event: BeforeDeviceApproveEvent) -> None:
         if event.user_id == "test":
             inner.append(
-                auth.approve_device_authorization(codes["user_code"], user_id="other")
+                auth.approve_device_authorization(
+                    codes["user_code"], user_id="other", session_id=None
+                )
             )
 
-    outer = auth.approve_device_authorization(codes["user_code"], user_id="test")
+    outer = auth.approve_device_authorization(
+        codes["user_code"], user_id="test", session_id=None
+    )
 
     assert (inner, outer) == ([True], False)
     wait(clock)
@@ -815,7 +901,9 @@ def test_an_approval_after_expiry_fails(
     clock.shift(timedelta(seconds=900))
 
     assert error_of(approve(browser, token, codes["user_code"])) == "invalid_user_code"
-    assert not auth.approve_device_authorization(codes["user_code"], user_id="test")
+    assert not auth.approve_device_authorization(
+        codes["user_code"], user_id="test", session_id=None
+    )
     assert error_of(poll(device, codes["device_code"])) == "expired_token"
     assert device_sessions(session_storage) == []
 
@@ -848,7 +936,9 @@ def test_a_poll_after_the_token_was_handed_out_gets_expired_token(
     auth: CrossAuth, device: TestClient, session_storage, secondary_storage, clock
 ) -> None:
     codes = start(device)
-    auth.approve_device_authorization(codes["user_code"], user_id="test")
+    auth.approve_device_authorization(
+        codes["user_code"], user_id="test", session_id=None
+    )
     assert poll(device, codes["device_code"]).status_code == 200
 
     wait(clock)
@@ -861,7 +951,9 @@ def test_a_poll_racing_the_one_that_gets_the_token_gets_no_session(
     auth: CrossAuth, device: TestClient, secondary_storage, session_storage, clock
 ) -> None:
     codes = start(device)
-    auth.approve_device_authorization(codes["user_code"], user_id="test")
+    auth.approve_device_authorization(
+        codes["user_code"], user_id="test", session_id=None
+    )
     competing: list[httpx.Response] = []
 
     def race() -> None:
@@ -885,7 +977,9 @@ def test_a_poll_during_the_login_of_another_gets_expired_token(
     auth: CrossAuth, device: TestClient, session_storage, clock
 ) -> None:
     codes = start(device)
-    auth.approve_device_authorization(codes["user_code"], user_id="test")
+    auth.approve_device_authorization(
+        codes["user_code"], user_id="test", session_id=None
+    )
     competing: list[httpx.Response] = []
 
     @auth.before("login")
@@ -908,7 +1002,9 @@ def test_a_poll_during_an_approval_is_still_pending(
         poll(device, codes["device_code"])
     )
 
-    assert auth.approve_device_authorization(codes["user_code"], user_id="test")
+    assert auth.approve_device_authorization(
+        codes["user_code"], user_id="test", session_id=None
+    )
 
     assert error_of(during[0]) == "authorization_pending"
     wait(clock)
@@ -923,7 +1019,9 @@ def test_nothing_creates_a_session_but_the_poll(
     denied = start(device)
     abandoned = start(device)
 
-    auth.approve_device_authorization(approved["user_code"], user_id="test")
+    auth.approve_device_authorization(
+        approved["user_code"], user_id="test", session_id=None
+    )
     auth.deny_device_authorization(denied["user_code"])
     auth.get_device_authorization(abandoned["user_code"])
 
@@ -960,7 +1058,9 @@ def test_a_refused_user_cannot_approve(
     refused.add("test")
 
     with pytest.raises(CrossAuthException) as raised:
-        guarded_auth.approve_device_authorization(codes["user_code"], user_id="test")
+        guarded_auth.approve_device_authorization(
+            codes["user_code"], user_id="test", session_id=None
+        )
     # The route resolves a refused user's session as no session.
     response = approve(browser, token, codes["user_code"])
 
@@ -975,7 +1075,9 @@ def test_a_user_refused_after_approving_gets_no_session(
 ) -> None:
     device = TestClient(make_app(guarded_auth))
     codes = start(device)
-    guarded_auth.approve_device_authorization(codes["user_code"], user_id="test")
+    guarded_auth.approve_device_authorization(
+        codes["user_code"], user_id="test", session_id=None
+    )
     refused.add("test")
     wait(clock)
 
@@ -1002,7 +1104,7 @@ def suspending_auth(
         secondary_storage,
         accounts_storage,
         session_storage,
-        user_can_authenticate=lambda user: (SUSPENDED if user.id in refused else True),
+        user_can_authenticate=lambda user: SUSPENDED if user.id in refused else True,
     )
 
 
@@ -1014,7 +1116,9 @@ def test_approval_raises_the_refusal_user_can_authenticate_returns(
     refused.add("test")
 
     with pytest.raises(CrossAuthException) as raised:
-        suspending_auth.approve_device_authorization(codes["user_code"], user_id="test")
+        suspending_auth.approve_device_authorization(
+            codes["user_code"], user_id="test", session_id=None
+        )
 
     assert raised.value is SUSPENDED
     assert suspending_auth.get_device_authorization(codes["user_code"]) is not None
@@ -1026,7 +1130,9 @@ def test_the_poll_answers_with_the_refusal_user_can_authenticate_returns(
 ) -> None:
     device = TestClient(make_app(suspending_auth))
     codes = start(device)
-    suspending_auth.approve_device_authorization(codes["user_code"], user_id="test")
+    suspending_auth.approve_device_authorization(
+        codes["user_code"], user_id="test", session_id=None
+    )
     refused.add("test")
     wait(clock)
 
@@ -1129,7 +1235,9 @@ def test_approval_hooks_see_the_user_and_the_request(
     second = start(device)
 
     approve(browser, sign_in(session_storage), first["user_code"])
-    auth.approve_device_authorization(second["user_code"], user_id="test")
+    auth.approve_device_authorization(
+        second["user_code"], user_id="test", session_id=None
+    )
 
     assert [event.user_id for event in before] == ["test", "test"]
     assert [event.user_id for event in after] == ["test", "test"]
@@ -1140,6 +1248,9 @@ def test_approval_hooks_see_the_user_and_the_request(
     assert route.request.headers["user-agent"] == BROWSER_USER_AGENT
     assert method.request is None
     assert before[0].device_authorization == route.device_authorization
+    [approving] = session_storage.records.values()
+    assert [event.session_record for event in before] == [approving, None]
+    assert [event.session_record for event in after] == [approving, None]
 
 
 def test_an_approval_hook_that_refuses_leaves_the_request_pending(
@@ -1190,7 +1301,9 @@ def test_the_grant_runs_its_hooks_around_the_login(
         after.append(event)
 
     codes = start(device, scope="deploy")
-    auth.approve_device_authorization(codes["user_code"], user_id="test")
+    auth.approve_device_authorization(
+        codes["user_code"], user_id="test", session_id=None
+    )
     wait(clock)
     response = poll(device, codes["device_code"])
 
@@ -1227,7 +1340,9 @@ def test_a_grant_hook_that_refuses_ends_the_request(
         raise CrossAuthException("invalid_scope", "Deploy access is not enabled")
 
     codes = start(device, scope="deploy")
-    auth.approve_device_authorization(codes["user_code"], user_id="test")
+    auth.approve_device_authorization(
+        codes["user_code"], user_id="test", session_id=None
+    )
 
     response = poll(device, codes["device_code"])
 
@@ -1281,7 +1396,9 @@ def test_every_key_expires_with_the_request(
     wait(clock, 60)
     poll(device, codes["device_code"])
     wait(clock, 30)
-    auth.approve_device_authorization(codes["user_code"], user_id="test")
+    auth.approve_device_authorization(
+        codes["user_code"], user_id="test", session_id=None
+    )
 
     ttls = {
         key.split(":")[2]: secondary_storage.ttls[key]

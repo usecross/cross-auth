@@ -124,7 +124,7 @@ def test_only_one_of_two_concurrent_approvals_wins(
         results = list(
             executor.map(
                 lambda user_id: auth.approve_device_authorization(
-                    codes["user_code"], user_id=user_id
+                    codes["user_code"], user_id=user_id, session_id=None
                 ),
                 ["test", "other"],
             )
@@ -145,7 +145,9 @@ def test_only_one_of_two_concurrent_polls_gets_a_token(
     session_storage: MemorySessionStorage,
 ) -> None:
     codes = start(device)
-    assert auth.approve_device_authorization(codes["user_code"], user_id="test")
+    assert auth.approve_device_authorization(
+        codes["user_code"], user_id="test", session_id=None
+    )
     storage.racing = True
 
     with ThreadPoolExecutor(max_workers=2) as executor:

@@ -24,6 +24,7 @@ from ._accounts import require_committed_accounts
 from ._config import Config
 from ._device import (
     DeviceAuthorization,
+    active_session,
     approve_device_authorization,
     deny_device_authorization,
     get_device_authorization,
@@ -521,21 +522,41 @@ class CrossAuth:
         """
         return get_device_authorization(self._context, user_code)
 
-    def approve_device_authorization(self, user_code: str, *, user_id: Any) -> bool:
+    def approve_device_authorization(
+        self, user_code: str, *, user_id: Any, session_id: Any | None
+    ) -> bool:
         """Approve the request ``user_code`` belongs to, for ``user_id``.
 
         Call it for the signed-in user once they confirm on your approval page,
-        never when the page loads. Returns ``False``, and changes nothing,
-        when no pending request has that code; of concurrent approvals and
-        denials only one returns ``True``. A user ``user_can_authenticate``
-        refuses, or a ``device.approve`` before hook that raises, raises
-        ``CrossAuthException`` and leaves the request pending; the hooks get
+        never when the page loads. ``session_id`` is the session they are
+        signed in with, such as ``get_current_session(request).id``: the
+        approval lasts only while that session is active, so revoking the
+        user's sessions also ends an approval the device has not collected.
+        Pass ``None`` only when Cross Auth does not store that session; nothing
+        then ends the approval before the request expires.
+
+        Returns ``False``, and changes nothing, when no pending request has
+        that code; of concurrent approvals and denials only one returns
+        ``True``. Raises ``CrossAuthException``, and leaves the request
+        pending, for a ``session_id`` that is not an active session of the
+        user (``unauthorized``, 401), a user ``user_can_authenticate`` refuses,
+        or a ``device.approve`` before hook that raises; the hooks get
         ``request=None``. No session exists yet: the device's next poll of
         ``/token`` creates it, through the ``login`` hooks and with
         ``login_method="device"``.
         """
+        session = None
+        if session_id is not None:
+            self._require_session_storage()
+            session = active_session(self._context, session_id, user_id=user_id)
+            if session is None:
+                raise CrossAuthException(
+                    "unauthorized",
+                    "The approving session has ended",
+                    status_code=401,
+                )
         return approve_device_authorization(
-            self._context, user_code, user_id=str(user_id)
+            self._context, user_code, user_id=str(user_id), session=session
         )
 
     def deny_device_authorization(self, user_code: str) -> bool:

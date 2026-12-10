@@ -1304,7 +1304,9 @@ def _poll_approved_device(auth: CrossAuth) -> Any:
     """Run the device grant for the test user up to the poll after the approval."""
     with app_for(auth) as device:
         codes = device.post("/device/code", data={"client_id": "app-client"}).json()
-        assert auth.approve_device_authorization(codes["user_code"], user_id="test")
+        assert auth.approve_device_authorization(
+            codes["user_code"], user_id="test", session_id=None
+        )
         return device.post(
             "/token",
             data={

@@ -8,7 +8,9 @@ with its device code until it gets a token.
 
 Approval only records the decision. The session is created by the poll that
 consumes it, through the ``login`` hooks like any other token, so a request
-the device stops polling for leaves no session behind.
+the device stops polling for leaves no session behind. The approval lasts
+only while the session it was given from does: revoking that session, as an
+account recovery does, ends an approval no poll has collected yet.
 
 State lives in ``SecondaryStorage`` alone, under SHA-256 hashes of the codes,
 and every key expires with the request:
@@ -55,10 +57,11 @@ from ._session import (
     ResolvedSession,
     clean_ip,
     clean_user_agent,
+    get_user_session,
     request_metadata,
 )
 from ._session_routes import _hook_error, _json, _responses, _session_endpoint
-from ._storage import SecondaryStorage
+from ._storage import SecondaryStorage, SessionRecord, session_status
 from .exceptions import CrossAuthException
 from .hooks import (
     AfterDeviceApproveEvent,
@@ -147,6 +150,8 @@ class _DeviceRequestData(BaseModel):
 class _Decision(BaseModel):
     # The user who approved, or None for a denial.
     user_id: str | None
+    # The session they approved from, when Cross Auth stores it.
+    session_id: str | None = None
 
 
 class _PollState(BaseModel):
@@ -390,11 +395,8 @@ def _find_pending(context: Context, user_code: str) -> _PendingRequest | None:
     )
 
 
-def _decide(context: Context, pending: _PendingRequest, user_id: str | None) -> bool:
-    """Record an approval for ``user_id``, or a denial for ``None``.
-
-    Returns False when another approval or denial got there first.
-    """
+def _decide(context: Context, pending: _PendingRequest, decision: _Decision) -> bool:
+    """Record ``decision`` unless another approval or denial got there first."""
     storage = context.secondary_storage
     # The single-use step: of concurrent decisions, only the one that pops
     # the user code records anything.
@@ -405,7 +407,7 @@ def _decide(context: Context, pending: _PendingRequest, user_id: str | None) -> 
         return False
     storage.set(
         DECISION_KEY.format(hash=pending.device_hash),
-        _Decision(user_id=user_id).model_dump_json(),
+        decision.model_dump_json(),
         ttl=ttl,
     )
     return True
@@ -419,14 +421,32 @@ def get_device_authorization(
     return None if pending is None else pending.authorization
 
 
+def active_session(
+    context: Context, session_id: object, *, user_id: object
+) -> SessionRecord | None:
+    """Return the user's session ``session_id`` while it is active."""
+    storage = context.session_storage
+    if storage is None:
+        return None
+    session = get_user_session(session_id, storage, user_id=user_id)
+    if session is None or session_status(session) != "active":
+        return None
+    return session
+
+
 def approve_device_authorization(
     context: Context,
     user_code: str,
     *,
     user_id: str,
+    session: SessionRecord | None,
     request: HTTPRequest | None = None,
 ) -> bool:
     """Approve the request ``user_code`` belongs to for ``user_id``.
+
+    ``session`` is the session the user approves from, or ``None`` when Cross
+    Auth does not store it. The poll refuses the approval once that session
+    has ended.
 
     Returns False, and changes nothing, when no pending request has that
     code: unknown, expired, or already approved or denied. A user
@@ -445,16 +465,21 @@ def approve_device_authorization(
         BeforeDeviceApproveEvent(
             user_id=user_id,
             device_authorization=pending.authorization,
+            session_record=session,
             request=request,
         ),
     )
-    if not _decide(context, pending, user_id):
+    decision = _Decision(
+        user_id=user_id, session_id=None if session is None else str(session.id)
+    )
+    if not _decide(context, pending, decision):
         return False
     context.hooks.run_after(
         "device.approve",
         AfterDeviceApproveEvent(
             user_id=user_id,
             device_authorization=pending.authorization,
+            session_record=session,
             request=request,
         ),
     )
@@ -471,7 +496,7 @@ def deny_device_authorization(context: Context, user_code: str) -> bool:
     pending = _find_pending(context, user_code)
     if pending is None:
         return False
-    return _decide(context, pending, None)
+    return _decide(context, pending, _Decision(user_id=None))
 
 
 def _expired() -> CrossAuthException:
@@ -572,6 +597,14 @@ def redeem_device_code(
         raise _expired() from None
     if decision.user_id is None:
         raise CrossAuthException("access_denied", "The user denied the request")
+    if decision.session_id is not None and (
+        active_session(context, decision.session_id, user_id=decision.user_id) is None
+    ):
+        # Revoking the approving session, as an account recovery does, must
+        # also end what it approved and no poll has collected yet.
+        raise CrossAuthException(
+            "access_denied", "The session that approved the request has ended"
+        )
     return decision.user_id, _authorization(data, client)
 
 
@@ -620,6 +653,7 @@ def approve_device_route(
             context,
             body.user_code,
             user_id=str(current.record.user_id),
+            session=current.record,
             request=request,
         )
     except CrossAuthException as e:

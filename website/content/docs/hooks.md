@@ -714,12 +714,13 @@ def count_device_sign_ins(event: AfterDeviceCodeEvent) -> None:
 
 Runs when the signed-in user approves a request, after `user_can_authenticate`
 allowed them. The events have the approving `user_id`, the request as a
-`DeviceAuthorization`, and the approving browser's `request`, which is `None`
-when your code calls `approve_device_authorization`. A before hook that raises
-refuses the approval and leaves the request pending. The after hook runs once
-the approval is stored; the session is created later, when the device polls,
-through the `login` hooks. This before hook is policy-only and must return
-`None`.
+`DeviceAuthorization`, the `session_record` the user approves from, and the
+approving browser's `request`, which is `None` when your code calls
+`approve_device_authorization`. `session_record` is `None` when that call gave
+no `session_id`. A before hook that raises refuses the approval and leaves the
+request pending. The after hook runs once the approval is stored; the session is
+created later, when the device polls, through the `login` hooks. This before
+hook is policy-only and must return `None`.
 
 ```python
 from cross_auth.hooks import AfterDeviceApproveEvent, BeforeDeviceApproveEvent
@@ -730,6 +731,15 @@ def require_work_account(event: BeforeDeviceApproveEvent) -> None:
     if not profiles.is_work_account(event.user_id):
         raise CrossAuthException(
             "access_denied", "Approve devices from a work account", 403
+        )
+
+
+@auth.before("device.approve")
+def approve_from_a_browser(event: BeforeDeviceApproveEvent) -> None:
+    session = event.session_record
+    if session is not None and session.login_method == "device":
+        raise CrossAuthException(
+            "access_denied", "Approve devices from your browser", 403
         )
 
 

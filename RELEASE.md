@@ -38,6 +38,9 @@ oauth_server = OAuthServer(
   with `login_method="device"`. `user_can_authenticate` is asked when the user
   approves and again then. With two-factor authentication, the default rule does
   not challenge the device: the approving session passed any second factor.
+- An approval lasts only while the session that gave it is active: revoking the
+  user's sessions also ends an approval the device has not collected.
+  `auth.approve_device_authorization()` takes that session as `session_id`.
 - New hooks: `device.code`, whose before hook can attach metadata the approval
   page reads back, `device.approve`, and `token.device_code`.
 - `OAuthClient` gains an optional `client_name`. The authorization code and

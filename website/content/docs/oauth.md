@@ -420,12 +420,17 @@ def device_page(
 
 @app.post("/device", dependencies=[Depends(require_browser_origin)])
 def decide(
-    user: Annotated[User, Depends(auth.require_current_user)],
+    request: Request,
     user_code: Annotated[str, Form()],
     approve: Annotated[bool, Form()],
 ):
+    session = auth.get_current_session(request)
+    if session is None:
+        raise HTTPException(401)
     if approve:
-        decided = auth.approve_device_authorization(user_code, user_id=user.id)
+        decided = auth.approve_device_authorization(
+            user_code, user_id=session.user_id, session_id=session.id
+        )
     else:
         decided = auth.deny_device_authorization(user_code)
     if not decided:
@@ -441,6 +446,13 @@ denied, and one whose client `get_client` no longer returns. `ip` and
 `config["session"]["store_ip"]` off. The approve and deny methods return `False`
 in the same cases and change nothing; the routes answer `invalid_user_code`. The
 lookup route answers the same JSON as the method.
+
+`session_id` is the session the user approves from. The approval lasts only
+while that session is active, as the guarantees below say, and the method raises
+`CrossAuthException` (`unauthorized`, 401) for a session that is not an active
+one of the user. Pass `None` only when Cross-Auth does not store the session the
+user is signed in with; nothing then ends the approval before the request
+expires.
 
 The routes resolve the user from the request's session, as the
 [session routes](/docs/session-authentication#list-and-revoke-sessions) do, so
@@ -462,8 +474,14 @@ still work; approve through the methods and issue tokens with a `token_issuer`.
   `expired_token`.
 - **`user_can_authenticate` is asked twice**, when the user approves and again
   when the poll creates the session, since the user may be suspended in between.
-  A refusal at approval leaves the request pending, so the user can sign in with
-  another account and approve; one at the poll ends it with `access_denied`.
+- **An approval lasts only while the session that gave it does.** If that
+  session is revoked or expires before the device polls, the poll gets
+  `access_denied` and no session is created. Revoking a user's sessions, as you
+  do after a password reset, therefore also ends what a stolen session approved
+  and no device has collected. A session the device already has is one of the
+  user's sessions, and is revoked with them. A refusal at approval leaves the
+  request pending, so the user can sign in with another account and approve; one
+  at the poll ends it with `access_denied`.
 - **A device login is not asked for a second factor.** With
   [two-factor authentication](/docs/two-factor#which-sign-ins-are-challenged),
   the default rule does not challenge it: the user approves from a session that
