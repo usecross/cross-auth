@@ -608,7 +608,9 @@ def _callback_without_request(
 ) -> Response:
     """Answer a callback whose stored request is missing or expired."""
     if callback_data.error:
-        _log_callback_error(callback_data.error)
+        # Info, whatever the error: no stored request asked for this callback,
+        # so anyone can send it.
+        logger.info("OAuth error: %s", callback_data.error)
         return Response.error_redirect(
             context.default_next_url,
             error=callback_data.error,

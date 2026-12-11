@@ -182,6 +182,28 @@ def test_token_callback_logs_unexpected_provider_error(client: TestClient, caplo
     assert caplog.records[0].getMessage() == "OAuth error: invalid_request"
 
 
+@pytest.mark.parametrize("state", [None, "never-seen"])
+def test_callback_without_stored_request_logs_error_at_info(
+    client: TestClient, caplog, state: str | None
+):
+    # Anyone can send this callback, so its error is not worth an error log.
+    params = {"error": "invalid_request"}
+    if state is not None:
+        params["state"] = state
+
+    with caplog.at_level(logging.INFO, logger=auth_flow_logger.name):
+        resp = client.get("/fake/callback", params=params)
+
+    assert resp.status_code == 302
+    qs = parse_qs(urlparse(resp.headers["location"]).query)
+    assert qs["error"] == ["invalid_request"]
+    assert qs["error_description"] == ["Authorization failed: invalid_request"]
+    flow_records = [r for r in caplog.records if r.name == auth_flow_logger.name]
+    assert [(r.levelno, r.getMessage()) for r in flow_records] == [
+        (logging.INFO, "OAuth error: invalid_request")
+    ]
+
+
 @respx.mock
 def test_token_callback_no_code_redirects_client_with_error(
     client: TestClient,
