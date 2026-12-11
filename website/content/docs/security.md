@@ -36,6 +36,7 @@ Route paths below are relative to where you include `auth.router`:
 | `POST /device/code`                                                            | Rate-limit it: each call stores a request. Like `/token`, the device calls it without cookies, so exempt it from browser CSRF checks.                                                         |
 | `GET /device`                                                                  | Rate-limit lookups per user and per IP: user codes are short enough to type, so unlimited guesses would find other people's pending requests.                                                 |
 | `POST /device/approve`, `POST /device/deny`                                    | Require CSRF protection: an approval hands a session for the user to another device. Rate-limit them like the lookup.                                                                         |
+| Your endpoints that call `start_device_authorization` or `redeem_device_code`  | Rate-limit them as `POST /device/code` and `POST /token`. The device calls them without cookies, so exempt them from browser CSRF checks.                                                     |
 | Your password/native login, logout, password-change, session-revocation routes | Apply CSRF checks to browser endpoints, including login before a user has a session. Use POST or DELETE for mutations. Apply rate limits before calling Cross-Auth.                           |
 
 ## Protect browser requests in FastAPI
